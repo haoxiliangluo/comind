@@ -1877,18 +1877,49 @@
     sel.addRange(range);
     return true;
   }
+  // HTML → 纯文本：保留块级结构（段落/列表/表格行/代码块），丢掉所有样式。
+  // 直接用 text/plain 不够：浏览器序列化时会把 <li>/<p> 揉成一行，粘贴后挤成一堆。
+  const _PLAIN_BLOCK = new Set(["P", "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN",
+    "ASIDE", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL",
+    "TABLE", "TR", "HR", "FIGURE", "FIGCAPTION", "DL", "DT", "DD"]);
+  function htmlToPlainText(html) {
+    if (!html) return "";
+    let doc;
+    try { doc = new DOMParser().parseFromString(html, "text/html"); } catch (_) { return ""; }
+    let out = "";
+    function walk(node) {
+      node.childNodes.forEach((n) => {
+        if (n.nodeType === Node.TEXT_NODE) { out += n.textContent; return; }
+        if (n.nodeType !== Node.ELEMENT_NODE) return;
+        const tag = n.tagName;
+        if (tag === "BR") { out += "\n"; return; }
+        if (tag === "LI") { out += "\n- "; walk(n); out += "\n"; return; }
+        if (tag === "TD" || tag === "TH") { walk(n); out += " | "; return; }
+        if (_PLAIN_BLOCK.has(tag)) { out += "\n"; walk(n); out += "\n"; return; }
+        walk(n); // inline：直接取文本
+      });
+    }
+    walk(doc.body || doc);
+    return out
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .replace(/^\n+|\n+$/g, "");
+  }
   function onInputPaste(e) {
     const cd = e.clipboardData || window.clipboardData;
     if (!cd) return;
-    const text = cd.getData("text/plain") || "";
+    const html = cd.getData("text/html") || "";
     // 纯图片/文件粘贴：输入框不支持，直接吞掉（否则会插一堆带样式的 HTML）
     e.preventDefault();
+    // 优先解析 HTML（能保住段落/列表/表格行结构），没有或解析为空则退回 text/plain
+    const text = htmlToPlainText(html) || (cd.getData("text/plain") || "");
     if (text) insertPlainTextAtCursor(text);
   }
   function onInputDrop(e) {
     const dt = e.dataTransfer;
     if (!dt) return;
-    const text = dt.getData("text/plain") || "";
+    const text = htmlToPlainText(dt.getData("text/html") || "") || (dt.getData("text/plain") || "");
     e.preventDefault();
     if (!text) return;
     // 拖放：把插入点定位到鼠标位置（不支持 caretRangeFromPoint 的浏览器就退回光标处）
