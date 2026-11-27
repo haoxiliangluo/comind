@@ -507,6 +507,48 @@ def split_session_key(key: str) -> tuple[str, str]:
     return key, ""
 
 
+def usage_from_session_file(path: str) -> dict:
+    """从 pi 会话 jsonl 累加 usage（供非活跃会话的整图统计用）。
+
+    每条 assistant message 带 usage：{input, output, cacheRead, cacheWrite,
+    totalTokens, cost:{total}}——直接累加即可，与 get_session_stats 口径一致。
+    """
+    tok = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+    cost = 0.0
+    if not path:
+        return {"tokens": tok, "cost": cost}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                # 绝大多数行（用户消息/工具结果）不含 usage，先字符串快筛再解析
+                if '"usage"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                msg = ev.get("message")
+                u = msg.get("usage") if isinstance(msg, dict) else None
+                if not isinstance(u, dict):
+                    continue
+                for k, src in (("input", "input"), ("output", "output"),
+                               ("cacheRead", "cacheRead"), ("cacheWrite", "cacheWrite"),
+                               ("total", "totalTokens")):
+                    try:
+                        tok[k] += int(u.get(src) or 0)
+                    except (TypeError, ValueError):
+                        pass
+                c = u.get("cost")
+                if isinstance(c, dict):
+                    try:
+                        cost += float(c.get("total") or 0)
+                    except (TypeError, ValueError):
+                        pass
+    except OSError:
+        pass
+    return {"tokens": tok, "cost": cost}
+
+
 class ChatSession:
     """Wraps one pi --mode rpc subprocess for a single (map, branch) pair."""
 
@@ -1464,11 +1506,56 @@ class ChatSessionManager:
     # 一次 RPC 拿到全量：tokens（含缓存读写）/ cost / contextUsage（上下文占用）。
     # 前端用它在面板底部显示成本与上下文水位，避免"聊到爆上下文却不知道"。
     def get_session_stats(self, map_key: str, branch_uid: str = "") -> dict:
-        sess = self.get_or_spawn(map_key, branch_uid)
-        ev = self._rpc_request(sess, {"type": "get_session_stats"})
-        if not ev or not ev.get("success"):
+        """当前分支会话用量。
+
+        优先查活跃 pi 进程（RPC，含 contextUsage）；没活跃会话时不 spawn（避免
+        只是切分支看一眼就拉起一个 pi 进程），直接读 session 文件累加。
+        """
+        skey = session_key(map_key, branch_uid)
+        sf = self._mapping.get(skey)
+        sess = self._sessions.get(sf) if sf else None
+        if sess is not None:
+            ev = self._rpc_request(sess, {"type": "get_session_stats"})
+            if ev and ev.get("success"):
+                return ev.get("data") or {}
+        part = usage_from_session_file(sf or "")
+        tk = part["tokens"]
+        if not (tk["total"] or tk["input"]):
             return {}
-        return ev.get("data") or {}
+        return {"tokens": tk, "cost": part["cost"], "sessionSource": "file"}
+
+    def get_map_stats(self, map_key: str) -> dict:
+        """整图用量：当前 mapping 里该图**所有分支**会话累加。
+
+        活跃会话走 RPC（准到字节）；已驱逐的读 session 文件累加（口径一致）。
+        这样面板上的“整图总量”不会因为切分支/驱逐而跳变。
+        """
+        totals = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+        cost = 0.0
+        branches = 0
+        prefix = map_key + "::"
+        for skey, session_file in list(self._mapping.items()):
+            if skey != map_key and not skey.startswith(prefix):
+                continue
+            branches += 1
+            sess = self._sessions.get(session_file or "")
+            if sess is not None:
+                ev = self._rpc_request(sess, {"type": "get_session_stats"}, timeout=2)
+                data = (ev or {}).get("data") or {}
+                tk, c = data.get("tokens") or {}, data.get("cost")
+            else:
+                part = usage_from_session_file(session_file or "")
+                tk, c = part["tokens"], part["cost"]
+            try:
+                cost += float(c or 0)
+            except (TypeError, ValueError):
+                pass
+            for k in totals:
+                try:
+                    totals[k] += int(tk.get(k) or 0)
+                except (TypeError, ValueError):
+                    pass
+        return {"tokens": totals, "cost": round(cost, 6), "branches": branches}
 
     def get_thinking_levels(self, map_key: str, branch_uid: str = "") -> dict:
         """Get available thinking levels for the current model."""

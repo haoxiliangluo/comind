@@ -602,9 +602,15 @@ class ThinkingBody(BaseModel):
 
 @app.get("/api/chat/{map_key}/stats")
 def api_chat_stats(map_key: str, branch: str = ""):
-    """会话用量：tokens / cost / 上下文占用（pi 1.x get_session_stats）。"""
+    """当前分支会话用量：tokens / cost / 上下文占用（pi 1.x get_session_stats）。"""
     _check_map_key(map_key)
     return chat_manager.get_session_stats(map_key, branch)
+
+@app.get("/api/chat/{map_key}/stats_map")
+def api_chat_stats_map(map_key: str):
+    """整图总用量：该图所有分支会话累加（前端显示在最右端）。"""
+    _check_map_key(map_key)
+    return chat_manager.get_map_stats(map_key)
 
 @app.get("/api/chat/{map_key}/thinking_levels")
 def api_chat_thinking_levels(map_key: str, branch: str = ""):

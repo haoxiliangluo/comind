@@ -44,7 +44,9 @@
       thinkingLockHint: "锁定后所有新建脑图默认使用当前等级",
       thinkingLocked: "🔒 已锁定 {level}：新建脑图默认用该等级",
       thinkingUnlocked: "🔓 已解锁思考等级",
-      statsTooltip: "本会话累计用量：输入 / 输出 token（含缓存读）· 费用 · 上下文窗口占用",
+      statsTooltip: "当前分支会话累计：输入 / 输出 token（含缓存读）· 费用 · 上下文窗口占用",
+      statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
+      statsMapLabel: "整图",
       statsContext: "上下文",
       statsEmpty: "尚无用量",
       loading: "加载中…",
@@ -135,7 +137,9 @@
       thinkingLockHint: "Locked: new mind maps default to the current level",
       thinkingLocked: "🔒 Locked at {level}: new maps default to it",
       thinkingUnlocked: "🔓 Thinking level unlocked",
-      statsTooltip: "Session totals: input / output tokens (cache reads included) · cost · context window usage",
+      statsTooltip: "This branch session: input / output tokens (cache reads included) · cost · context window usage",
+      statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
+      statsMapLabel: "map",
       statsContext: "ctx",
       statsEmpty: "No usage yet",
       loading: "Loading…",
@@ -555,7 +559,10 @@
         <button class="ai-tool-btn" id="ai-bg" title="${t("background")}">📝 <span>${t("background")}</span></button>
         <button class="ai-tool-btn" id="ai-settings" title="${t("settings")}">⚙️ <span>${t("settings")}</span></button>
       </div>
-      <div class="ai-stats hidden" id="ai-stats" title="${t("statsTooltip")}"></div>
+      <div class="ai-stats-bar">
+        <span class="ai-stats hidden" id="ai-stats" title="${t("statsTooltip")}"></span>
+        <span class="ai-stats-total hidden" id="ai-stats-total" title="${t("statsMapTooltip")}"></span>
+      </div>
       <div class="ai-input-area">
         <div class="ai-quote-preview hidden" id="ai-quote-preview">
           <div class="ai-quote-preview-body">
@@ -714,6 +721,7 @@
     _currentSessionFile = "";
     setStreaming(false);
     disconnectSSE();
+    loadSessionStats();   // 切分支必须重算：用量条是 per-branch 的，不刷会显示上个分支的数字
     const msgs = document.getElementById("ai-messages");
     if (msgs) { msgs.innerHTML = ""; msgs.dataset.histSig = ""; }
     _stickBottom = true;
@@ -1331,6 +1339,7 @@
     _pendingBranchLabel = "";  // 已存在的 agent 从后端拿 label
     setStreaming(false);  // 清掉旧 session 的"思考中/中止"UI 残留
     disconnectSSE();
+    loadSessionStats();   // 切分支：用量条要换成新分支的数字
     clearMessages();
     document.getElementById("ai-session-list").classList.add("hidden");
     loadAgentLabel();
@@ -1365,6 +1374,7 @@
     const doSwitch = () => {
       _currentBranch = branch || "";
       _currentSessionFile = "";  // 新建/切换后等待 agents 刷新同步活跃会话
+      loadSessionStats();  // 新分支可能是空会话，用量条也该立即归零/换新
       // 立刻记住分支（不等 refreshAgents）：新分支还没发消息没有 session 文件，
       // 用户关面板再开时能恢复到该分支，而不是旧的 lastView session
       if (branch) recordLastView("", branch);
@@ -1475,6 +1485,7 @@
     }).then(() => {
       _currentBranch = branch || "";  // 切 session 时同步分支上下文
       _currentSessionFile = file;     // 前端维护当前查看的 session
+      loadSessionStats();             // 切 session：用量条跟当前分支走
       markRead(file);                 // 正在查看 = 已读
       recordLastView(file, branch || "");  // 记住"上次查看"，刷新后恢复
       // 跟随偏好（默认开）：优先对焦最近一次改图批次的根节点（focusUid），
@@ -2252,6 +2263,15 @@
     if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
     return String(n);
   }
+  function fmtCost(c) {
+    return "$" + (c < 1 ? c.toFixed(4) : c.toFixed(2));
+  }
+  function tokenParts(tk, withContext, cu) {
+    const parts = ["↑ " + fmtTokens(tk.input), "↓ " + fmtTokens(tk.output)];
+    if (tk.cacheRead) parts.push("💾 " + fmtTokens(tk.cacheRead));
+    return parts;
+  }
+  // 左侧：当前分支 agent 的会话用量 + 上下文水位
   function renderStats(d) {
     const el = document.getElementById("ai-stats");
     if (!el) return;
@@ -2263,19 +2283,35 @@
       return;
     }
     const cu = (d && d.contextUsage) || {};
-    const parts = ["↑ " + fmtTokens(tk.input), "↓ " + fmtTokens(tk.output)];
-    if (tk.cacheRead) parts.push("💾 " + fmtTokens(tk.cacheRead));
-    if (typeof d.cost === "number" && d.cost > 0) {
-      parts.push("$" + (d.cost < 1 ? d.cost.toFixed(4) : d.cost.toFixed(2)));
-    }
+    const parts = tokenParts(tk);
+    if (typeof d.cost === "number" && d.cost > 0) parts.push(fmtCost(d.cost));
     if (cu.percent != null) parts.push(t("statsContext") + " " + cu.percent + "%");
     el.textContent = parts.join("  ·  ");
     el.classList.remove("hidden");
+    // 上下文吃满前给信号：>=80% 变红，提醒开新会话或压缩
     el.classList.toggle("warn", (cu.percent || 0) >= 80);
+  }
+  // 右侧：整张脑图所有分支的累计用量（切分支不会变）
+  function renderMapStats(d) {
+    const el = document.getElementById("ai-stats-total");
+    if (!el) return;
+    const tk = (d && d.tokens) || null;
+    if (!tk || !(tk.total || tk.input || tk.output)) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    const parts = tokenParts(tk);
+    if (typeof d.cost === "number" && d.cost > 0) parts.push(fmtCost(d.cost));
+    el.textContent = t("statsMapLabel") + " " + parts.join(" · ");
+    el.classList.remove("hidden");
   }
   function loadSessionStats() {
     if (!document.getElementById("ai-stats")) return;
     fetch(api("stats")).then((r) => r.json()).then(renderStats).catch(() => {});
+    // 整图汇总不带 branch（后端按 map 累加所有分支）
+    fetch("/api/chat/" + encodeURIComponent(mapKey()) + "/stats_map")
+      .then((r) => r.json()).then(renderMapStats).catch(() => {});
   }
   function loadThinkingLevels(currentLevel) {
     const sel = document.getElementById("ai-thinking");
