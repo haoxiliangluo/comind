@@ -616,6 +616,10 @@
 
     const input = document.getElementById("ai-input");
     input.addEventListener("keydown", onInputKeydown);
+    // 粘贴/拖入一律拍平成纯文本，否则输入框里是原格式（字体/颜色/列表），
+    // 发出去却只剩 textContent —— 两边割裂
+    input.addEventListener("paste", onInputPaste);
+    input.addEventListener("drop", onInputDrop);
     // 历史消息里的引用 chip 是 innerHTML 插入的，用事件委托支持点击定位
     document.getElementById("ai-messages").addEventListener("click", (e) => {
       const chip = e.target.closest(".ai-quote-chip");
@@ -1851,6 +1855,52 @@
       else if (!(node.classList && node.classList.contains("ai-quote-chip"))) t += (node.textContent || "");
     });
     return t.replace(/\s+/g, " ").trim();
+  }
+  // ── 输入框内容统一为纯文本 ──
+  // 发送时 collectInputMessage 只取 textContent（富文本样式全丢），但 contenteditable
+  // 默认会把外部粘贴的 HTML（字体/颜色/加粗/列表/链接）原样存进来 → 输入框显示原格式、
+  // 发出去变统一格式。这里在入口拍平：只取 text/plain，按纯文本插入；
+  // 换行靠 CSS `white-space: pre-wrap` 保留（文本节点里的 \n 直接生效）。
+  function insertPlainTextAtCursor(text) {
+    const input = document.getElementById("ai-input");
+    if (!input || !text) return false;
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    const range = sel.getRangeAt(0);
+    if (!input.contains(range.startContainer)) return false;
+    range.deleteContents();
+    const node = document.createTextNode(text);
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return true;
+  }
+  function onInputPaste(e) {
+    const cd = e.clipboardData || window.clipboardData;
+    if (!cd) return;
+    const text = cd.getData("text/plain") || "";
+    // 纯图片/文件粘贴：输入框不支持，直接吞掉（否则会插一堆带样式的 HTML）
+    e.preventDefault();
+    if (text) insertPlainTextAtCursor(text);
+  }
+  function onInputDrop(e) {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const text = dt.getData("text/plain") || "";
+    e.preventDefault();
+    if (!text) return;
+    // 拖放：把插入点定位到鼠标位置（不支持 caretRangeFromPoint 的浏览器就退回光标处）
+    if (document.caretRangeFromPoint) {
+      const r = document.caretRangeFromPoint(e.clientX, e.clientY);
+      if (r) {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+    }
+    insertPlainTextAtCursor(text);
   }
   function undoQuoteChip() {
     while (_chipUndo.length) {

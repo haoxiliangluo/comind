@@ -244,6 +244,8 @@
 .ai-input-wrap { padding: 8px 10px 4px; max-height: 110px; overflow-y: auto; }
 .ai-input {
   min-height: 34px; outline: none; line-height: 1.5; font-size: 13px;
+  /* 粘贴一律存纯文本，多行靠文本节点里的 \n 显示（否则换行会被折叠成空格） */
+  white-space: pre-wrap; word-break: break-word;
 }
 .ai-input:empty::before { content: attr(data-placeholder); color: #c0c4cc; }
 .ai-input-buttons {
