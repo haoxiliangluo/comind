@@ -482,6 +482,7 @@ def _check_map_key(map_key: str):
 class ChatPromptBody(BaseModel):
     message: str
     context: dict | None = None
+    quote: dict | None = None     # 微信式引用：{role, text} 用户在追问时引用的历史消息
     branch_uid: str = ""
 
 class SwitchBody(BaseModel):
@@ -510,7 +511,7 @@ def api_chat_prompt(map_key: str, body: ChatPromptBody, request: Request):
     if len(body.message) > 30000:
         raise HTTPException(400, "消息过长（限 30000 字符） / Message too long (max 30000 chars)")
     lang = request.headers.get("X-Lang") or None
-    chat_manager.prompt(map_key, body.message, body.context, lang=lang, branch_uid=body.branch_uid)
+    chat_manager.prompt(map_key, body.message, body.context, lang=lang, branch_uid=body.branch_uid, quote=body.quote)
     return {"status": "ok"}
 
 @app.get("/api/chat/{map_key}/events")
@@ -831,8 +832,11 @@ window.initCapture = () => {{
       installExportFix(mindMap);
       // P2: 人类编辑锁——双击编辑节点时上报后端，AI 的 apply_ops 会跳过被人编辑的节点
       mindMap.on('before_show_text_edit', () => {{
+        // 取当前被编辑节点：富文本/普通文本编辑器自己会在 emit 前记录 node，比 activeNodeList 可靠
+        const richNode = mindMap.richText && mindMap.richText.node;
+        const teNode = mindMap.renderer && mindMap.renderer.textEdit && mindMap.renderer.textEdit.currentNode;
         const active = mindMap.renderer.activeNodeList;
-        const node = active && active[0];
+        const node = richNode || teNode || (active && active[0]);
         if (node && node.uid) {{
           fetch('/api/editing/' + encodeURIComponent(window.currentFileName) + '/lock', {{
             method: 'POST', headers: {{'Content-Type': 'application/json'}},
@@ -851,35 +855,65 @@ window.initCapture = () => {{
   }}
 }};
 
-// ===== 画布避让（编辑节点时动画布，聊天面板不动）=====
-// 节点文本编辑时，若节点与聊天面板重叠，平移画布让被编辑节点离开面板遮挡。
+// ===== 编辑定位（编辑节点时动画布，聊天面板不动）=====
+// 节点文本编辑时，把被编辑节点平移到「可用区域」的正中间（水平+垂直居中）：
+//   · AI 面板打开 → 可用区 = 面板未遮挡的那半边屏幕
+//   · AI 面板关闭 → 可用区 = 整个视口
+// 效果：无论哪个节点、原来在哪儿、面板开没开，编辑时都稳定出现在可视区中心，不用满图找编辑框。
 // Fire-and-forget：平移后不恢复、不接管、无状态——画布位置从此归用户自己控制。
-// 下次编辑若节点仍被挡（用户拖动画布后可能重新被挡），overlap 判断会再次让开。
 function avoidMapForEdit(node) {{
-  const panel = document.getElementById('ai-panel');
-  if (!panel || panel.classList.contains('hidden')) return; // 面板未开，无需避让
   // 编辑时节点文本组被 hide（rect 全 0），用节点整体 group 的 rect
   const el = (node && node.group && node.group.node) ||
              (node && node._textData && node._textData.node && node._textData.node.node);
   if (!el) return;
   const nr = el.getBoundingClientRect();
-  const pr = panel.getBoundingClientRect();
-  const overlap = !(nr.right <= pr.left || nr.left >= pr.right ||
-                    nr.bottom <= pr.top || nr.top >= pr.bottom);
-  if (!overlap) return; // 不重叠不动，避免打扰
   const v = mindMapInstance && mindMapInstance.view;
   if (!v) return;
-  // 屏幕位移量：让节点整体移出面板区域，留 24px 边距
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
   const margin = 24;
-  let dx;
-  if ((pr.left + pr.width / 2) > window.innerWidth / 2) {{
-    // 面板在右半屏 → 节点左移（节点右边缘让到面板左边缘之外）
-    dx = pr.left - nr.right - margin;
-  }} else {{
-    // 面板在左半屏 → 节点右移（节点左边缘让到面板右边缘之外）
-    dx = pr.right - nr.left + margin;
+  const panel = document.getElementById('ai-panel');
+  const panelVisible = !!(panel && !panel.classList.contains('hidden'));
+
+  // 可用区：面板打开→避开它（取另一半屏）；面板关闭→整个视口
+  let freeLeft = 0, freeRight = vw, panelOnRight = false, pr = null;
+  if (panelVisible) {{
+    pr = panel.getBoundingClientRect();
+    panelOnRight = (pr.left + pr.width / 2) > vw / 2;
+    freeLeft = panelOnRight ? 0 : Math.min(vw, pr.right);
+    freeRight = panelOnRight ? Math.max(0, pr.left) : vw;
   }}
-  v.translateXY(dx, 0);
+  const freeW = freeRight - freeLeft;
+
+  const nodeCx = (nr.left + nr.right) / 2;
+  const nodeCy = (nr.top + nr.bottom) / 2;
+
+  let dx = 0, dy = 0;
+  if (panelVisible && freeW < 180) {{
+    // 可用区过窄（面板几乎占满屏幕）：退化为「最小必要位移」，只保证节点不被遮挡
+    dx = panelOnRight ? (pr.left - nr.right - margin) : (pr.right - nr.left + margin);
+  }} else {{
+    // 可用区够大：节点摆到可用区正中（水平 + 垂直都居中）
+    dx = (freeLeft + freeRight) / 2 - nodeCx;
+    dy = (vh / 2) - nodeCy;
+  }}
+
+  // 抖动抑制：偏差小于 8px 的方向不动（已经在中心附近就不打扰）
+  const jitter = 8;
+  if (Math.abs(dx) < jitter) dx = 0;
+  if (Math.abs(dy) < jitter) dy = 0;
+  // 调试探针：控制台执行 window.__lastAvoid 可看本次定位的完整参数
+  window.__lastAvoid = {{
+    panelVisible: panelVisible, hidden: panel ? panel.classList.contains('hidden') : null,
+    panelRect: panelVisible && pr ? {{ left: Math.round(pr.left), top: Math.round(pr.top), width: Math.round(pr.width), height: Math.round(pr.height) }} : null,
+    vw: vw, vh: vh, freeLeft: Math.round(freeLeft), freeRight: Math.round(freeRight),
+    nodeCx: Math.round(nodeCx), nodeCy: Math.round(nodeCy), dx: Math.round(dx), dy: Math.round(dy),
+    targetCx: Math.round((freeLeft + freeRight) / 2), targetCy: Math.round(vh / 2),
+    moved: !(dx === 0 && dy === 0)
+  }};
+  if (dx === 0 && dy === 0) return;
+  v.translateXY(dx, dy);
   // 编辑框是独立 fixed DOM，平移画布后必须重定位。
   // before_show_text_edit 在库的 showEditText 中间 emit：emit 后库会用平移前的旧 rect 设置 left/top，
   // 所以这里不能同步重定位，要等库设置完成（下一帧）再覆盖成节点新位置。

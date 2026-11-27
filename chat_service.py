@@ -552,7 +552,12 @@ class ChatSession:
             self.session_file = str(SESSION_DIR / _new_session_filename(self.map_key, self.branch_uid))
         env = dict(os.environ)
         env.update(PROVIDER_KEYS)
-        env["SMM_API_BASE"] = os.environ.get("SMM_API_BASE", "http://localhost:8789")
+        # 脑图工具必须与浏览器连**同一个后端进程**：指向本进程自己（SMM_PORT），
+        # 不再沿用外部 SMM_API_BASE —— 它历史上写死指向打包版 8789，而浏览器连的是
+        # 本实例（8790），两个进程各有一份 _map_state：用户在画布上的编辑只会进
+        # 8790 的内存，AI 却从 8789 的内存读 → 永远看不到用户新增/修改的节点
+        # （磁盘文件是唯一共享真相，而写入路径按磁盘走，所以只有「AI 改 → 用户能看到」）。
+        env["SMM_API_BASE"] = f"http://localhost:{os.environ.get('SMM_PORT', '8790')}"
         env["MAP_KEY"] = self.map_key
         env["BRANCH_UID"] = self.branch_uid
         env.setdefault("PI_CODING_AGENT_DIR", str(_DATA_DIR / "pi-agent"))
@@ -610,7 +615,10 @@ class ChatSession:
         cmd = list(PI_LAUNCH) + [
             "--mode", "rpc",
             "--provider", "deepseek",
-            "--model", "deepseek-v4-flash",
+            # 必须与 ~/.comind/pi-agent/models-store.json 里的 model id 一致（deepseek-flash），
+            # 否则 pi 1.x 会报 "Model not found ... Using custom model id"，
+            # 拿不到该模型的 compat 配置（thinkingFormat=deepseek、reasoning_content 回传等）。
+            "--model", "deepseek-flash",
             "--thinking", self.thinking_level,
             "-e", str(EXT_PATH),
             "--session-dir", str(SESSION_DIR),
@@ -914,12 +922,21 @@ class ChatSessionManager:
             return sess
 
     def prompt(self, map_key: str, message: str, context: dict | None = None, lang: str | None = None,
-               branch_uid: str = "") -> None:
+               branch_uid: str = "", quote: dict | None = None) -> None:
         skey = session_key(map_key, branch_uid)
         if lang:
             self._lang_pref[skey] = lang
         sess = self.get_or_spawn(map_key, branch_uid)
         parts = []
+        # 微信式引用：用户引用了某条历史消息再追问。放在最前面（协议块必须在
+        # 首行，_split_quote/_parse_user_msg 才能剥离），且不用多行——引文里
+        # 的换行折叠成空格，避免和 NODE_ASSIST 多行协议相互干扰。
+        if isinstance(quote, dict):
+            qrole = "user" if (quote.get("role") == "user") else "assistant"
+            qtext = " ".join(str(quote.get("text") or "").split())
+            qtext = qtext.replace("[/QUOTE]", "").replace("[QUOTE", "")[:6000]
+            if qtext:
+                parts.append(f"[QUOTE role={qrole}]{qtext}[/QUOTE]")
         quoted_nodes = []
         if context:
             qn = context.get("quoted_nodes") or []
@@ -1269,7 +1286,7 @@ class ChatSessionManager:
            从文件名提取分支 slug（branch_uid 前 8 位），在脑图节点 uid 里
            前缀匹配——保证同一分支的历史 session 仍显示正确的分支标签。
         """
-        for skey, sf in self._mapping.items():
+        for skey, sf in list(self._mapping.items()):  # 快照：并发创建/删除会话时避免 dictionary changed size during iteration
             mkey, b = split_session_key(skey)
             if mkey == map_key and b and sf == session_file:
                 return b
@@ -1342,7 +1359,7 @@ class ChatSessionManager:
             "streaming": root_sess is not None and root_sess._in_turn,
         }
         # 各分支 agent（来自 mapping 键 map_key::branch_uid）
-        for skey, sf in self._mapping.items():
+        for skey, sf in list(self._mapping.items()):  # 快照：避免并发修改抛 RuntimeError
             mkey, b = split_session_key(skey)
             if mkey != map_key or not b:
                 continue
@@ -1644,11 +1661,13 @@ class ChatSessionManager:
             return {"ok": False, "error": "找不到目标轮次消息（session 文件已变化）"}
         target_msg = ""
         target_quoted_list = []
+        target_quote = None
         ums = _user_messages_from_jsonl(Path(session_file))
         for um in ums:
             if um["user_msg_idx"] == user_msg_idx:
                 target_msg = um["user_msg"]
                 target_quoted_list = um.get("quoted_list") or []
+                target_quote = um.get("quote")
                 break
         keep = lines[:cut]
         _atomic_write(Path(session_file), "\n".join(keep) + ("\n" if keep else ""))
@@ -1695,6 +1714,7 @@ class ChatSessionManager:
             "user_msg": target_msg,
             "quoted_list": target_quoted_list,
             "quoted": target_quoted_list[0] if target_quoted_list else None,
+            "quote": target_quote,
             "quoted_list_exists": quoted_list_exists,
             "map_restored": map_restored,
             # 回滚后的完整树：_commit_map 已更新 _map_state 为反向应用后的树。
@@ -3133,9 +3153,10 @@ def _user_messages_from_jsonl(path: Path) -> list[dict]:
     """从 session jsonl 提取全部轮次（user 消息）——轮次清单的权威来源。
 
     所有 session 天然有轮次（对话历史），不依赖 turns.json 的 diff 记录。
-    返回 [{user_msg_idx, user_msg, ts, quoted}]；
-    user_msg 剥离 NODE_ASSIST 前缀（含备注行），quoted 是解析出的引用信息
-    {uid, text, note}（非引用轮次为 None）。
+    返回 [{user_msg_idx, user_msg, ts, quoted, quote}]；
+    user_msg 剥离 NODE_ASSIST 前缀（含备注行）和 [QUOTE] 引用块，quoted 是
+    解析出的节点引用信息 {uid, text, note}（非引用轮次为 None），quote 是
+    微信式引用块 {role, text}（未引用消息为 None）。
     """
     out = []
     try:
@@ -3166,7 +3187,8 @@ def _user_messages_from_jsonl(path: Path) -> list[dict]:
                 c.get("text", "") for c in content
                 if isinstance(c, dict) and c.get("type") == "text"
             )
-        quoted_list, body = _parse_node_assist(text)
+        quote, rest_text = _split_quote(text)
+        quoted_list, body = _parse_node_assist(rest_text)
         ts = msg.get("timestamp") or e.get("timestamp") or 0
         if ts and ts > 1e12:
             ts = ts / 1000.0
@@ -3175,9 +3197,29 @@ def _user_messages_from_jsonl(path: Path) -> list[dict]:
             "user_msg": body,
             "quoted_list": quoted_list,
             "quoted": quoted_list[0] if quoted_list else None,
+            "quote": quote,
             "ts": ts,
         })
     return out
+
+
+_RE_QUOTE = re.compile(r"^\[QUOTE role=([^\]]*)\]([\s\S]*?)\[\/QUOTE\][ \t]*\n?")
+
+
+def _split_quote(text: str) -> tuple[dict | None, str]:
+    """拆出消息开头的 [QUOTE role=x]...[/QUOTE] 引用块（微信式引用历史消息）。
+
+    prompt() 拼装的格式：首行 [QUOTE role=assistant]引文[/QUOTE]，
+    其后是（可选的 NODE_ASSIST 协议段和）用户问题原文。
+    返回 ({role, text} | None, 去掉引用块后的剩余文本)。
+    """
+    if not text or not text.startswith("[QUOTE"):
+        return None, text
+    m = _RE_QUOTE.match(text)
+    if not m:
+        return None, text
+    return ({"role": m.group(1).strip() or "assistant", "text": m.group(2).strip()},
+            text[m.end():].lstrip("\n"))
 
 
 def _parse_node_assist(text: str) -> tuple[list[dict], str]:

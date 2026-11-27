@@ -83,6 +83,14 @@
       scNewSession: "新建会话",
       scNodeAssist: "当前节点求助",
       deleted: "已删除",
+      jumpBottom: "回到底部看最新内容",
+      quoteMsg: "引用这条消息（先选中文字则只引用选中部分）",
+      quoteFromUser: "引用我的消息",
+      quoteFromAssistant: "引用 AI 的回复",
+      quoteSelection: "引用选中",
+      quotePart: "选中片段",
+      quoteChars: "{n} 字",
+      quoteOmitted: "已省略中间 {n} 字",
     },
     en: {
       assistant: "AI Assistant",
@@ -163,6 +171,14 @@
       scNewSession: "New session",
       scNodeAssist: "Assist with current node",
       deleted: "Deleted",
+      jumpBottom: "Jump to latest",
+      quoteMsg: "Quote this message (or select text to quote only that)",
+      quoteFromUser: "Quoted your message",
+      quoteFromAssistant: "Quoted AI reply",
+      quoteSelection: "Quote selection",
+      quotePart: "selection",
+      quoteChars: "{n} chars",
+      quoteOmitted: "{n} chars omitted in middle",
     },
   };
   let _lang = null;
@@ -213,6 +229,195 @@
   const _sessionPageSize = 20;   // 历史列表每页 session 数（防卡顿：session 多时不整页渲染）
   let _pollTimer = null;         // 后台 agent 状态轮询（面板打开期间每 3s）
   let _agentsSnapshot = {};      // 上次轮询的 branch_uid → streaming，用于检测开始/完成
+
+  /* ── 消息区滚动策略：贴底才自动跟随，用户往上翻阅历史时绝不打断 ──
+     以前的实现每来一个流式 delta / 每条新气泡都无条件 scrollTop=scrollHeight，
+     SSE 重连（recoverStreamState → loadHistory(true)）还会整块重建消息区，
+     结果用户翻历史时被反复拽回最底部。现在统一走 stickBottom 判定。 */
+  const STICK_THRESHOLD = 80;    // px：离底部多近算"贴底"
+  let _stickBottom = true;       // 当前是否贴底跟随（随 scroll 事件更新）
+  function isNearBottom(box) {
+    if (!box) return true;
+    return box.scrollHeight - box.scrollTop - box.clientHeight <= STICK_THRESHOLD;
+  }
+  // 自动跟随：只有贴底时才滚到底，否则保持用户当前位置
+  function autoScroll(box) {
+    if (!box) box = document.getElementById("ai-messages");
+    if (!box) return;
+    if (_stickBottom) box.scrollTop = box.scrollHeight;
+  }
+  // "回到底部"浮标：非贴底时显示，有新内容提示用户
+  function updateJumpBtn(autoShow) {
+    const btn = document.getElementById("ai-jump-bottom");
+    if (!btn) return;
+    const box = document.getElementById("ai-messages");
+    const show = box && !isNearBottom(box);
+    btn.classList.toggle("hidden", !show);
+    if (!show) btn.classList.remove("bump");
+    else if (autoShow) btn.classList.add("bump");
+  }
+  // 清空消息区（切 session / 新建 / 回滚）：重置签名与贴底状态，
+  // 否则切到新会话后 _stickBottom 还残留上一个会话的"翻历史中"状态
+  function clearMessages() {
+    const box = document.getElementById("ai-messages");
+    if (!box) return;
+    box.innerHTML = "";
+    box.dataset.histSig = "";
+    _stickBottom = true;
+    updateJumpBtn(false);
+    clearQuote();   // 引用属于上一轮上下文，切会话后不残留
+  }
+
+  /* ── 消息引用（微信式）：引用某条历史消息再追问，AI 能对应上"上面那条" ──
+     前端格式进 prompt 后在消息开头拼一段 [QUOTE role=assistant]...[/QUOTE]，
+     后端透传给 agent；历史重读时 renderUserMsg 再把它渲染成引用块。 */
+  const QUOTE_MAX = 4000;      // 引用正文上限（超出则保留头尾、略去中间，避免上下文膨胀）
+  const QUOTE_HEAD_RATIO = 0.7;
+  let _pendingQuote = null;   // {role, text, len, cut, sel} 待发送的引用
+  // 长文本智能截断：只截开头会把结论（通常在末尾）删掉，所以保留头 70% + 尾 30%
+  function truncateQuote(text) {
+    const s = (text || "").trim();
+    if (s.length <= QUOTE_MAX) return { text: s, cut: 0 };
+    const head = Math.floor(QUOTE_MAX * QUOTE_HEAD_RATIO);
+    const tail = QUOTE_MAX - head;
+    const omitted = s.length - QUOTE_MAX;
+    return { text: s.slice(0, head) + "\n…（此处略去 " + omitted + " 字）…\n" + s.slice(-tail), cut: omitted };
+  }
+  function msgQuoteHtml(role, text) {
+    const label = role === "user" ? t("quoteFromUser") : t("quoteFromAssistant");
+    return '<div class="ai-msg-quote"><div class="ai-msg-quote-label">❝ ' + esc(label) +
+      '</div><div class="ai-msg-quote-text">' + esc(text || "") + "</div></div>";
+  }
+  // 把 DOM 节点往上找所属气泡（选区的锚点/焦点用它定位）
+  function bubbleOf(node) {
+    let el = node && (node.nodeType === 1 ? node : node.parentNode);
+    while (el && el !== document.body) {
+      if (el.classList && el.classList.contains("ai-bubble")) return el;
+      el = el.parentNode;
+    }
+    return null;
+  }
+  // 当前选区若落在同一气泡内，返回 {role, text, bubble}；否则 null
+  function selectionInBubble() {
+    try {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) return null;
+      const text = sel.toString().trim();
+      if (!text) return null;
+      const a = bubbleOf(sel.anchorNode), b = bubbleOf(sel.focusNode);
+      if (!a || a !== b) return null;
+      return { role: a.classList.contains("user") ? "user" : "assistant", text, bubble: a };
+    } catch (_) { return null; }
+  }
+  function bubblePlainText(div) {
+    if (!div) return "";
+    const raw = div.dataset.rawText;
+    if (raw) return raw.trim();
+    // 兼底：拷一份去掉引用按钮后取纯文本（用户气泡没存 raw）
+    const clone = div.cloneNode(true);
+    clone.querySelectorAll(".ai-quote-btn").forEach((n) => n.remove());
+    return (clone.innerText || clone.textContent || "").trim();
+  }
+  function setQuote(role, text, meta) {
+    const s = (text || "").trim();
+    if (!s) return;
+    const r = truncateQuote(s);
+    _pendingQuote = {
+      role: role === "user" ? "user" : "assistant",
+      text: r.text,
+      len: s.length,
+      cut: r.cut,
+      sel: !!(meta && meta.sel),
+    };
+    renderQuotePreview();
+    hideSelBtn();
+    const inp = document.getElementById("ai-input");
+    if (inp) inp.focus();
+  }
+  function clearQuote() {
+    if (!_pendingQuote) return;
+    _pendingQuote = null;
+    renderQuotePreview();
+  }
+  function renderQuotePreview() {
+    const bar = document.getElementById("ai-quote-preview");
+    if (!bar) return;
+    if (!_pendingQuote) { bar.classList.add("hidden"); return; }
+    const q = _pendingQuote;
+    const base = q.role === "user" ? t("quoteFromUser") : t("quoteFromAssistant");
+    const bits = [base + (q.sel ? "（" + t("quotePart") + "）" : ""), t("quoteChars", { n: q.len })];
+    if (q.cut) bits.push(t("quoteOmitted", { n: q.cut }));
+    bar.querySelector(".ai-quote-preview-label").textContent = bits.join(" · ");
+    bar.querySelector(".ai-quote-preview-text").textContent = q.text;
+    bar.classList.remove("hidden");
+  }
+  /* ── 选中文字后的浮动「❝ 引用选中」按钮（只引一两句时用）── */
+  let _selBtn = null;
+  function hideSelBtn() {
+    if (_selBtn) { _selBtn.remove(); _selBtn = null; }
+  }
+  function showSelBtn() {
+    hideSelBtn();
+    const p = selectionInBubble();
+    if (!p) return;
+    let rect = null;
+    try { rect = window.getSelection().getRangeAt(0).getBoundingClientRect(); } catch (_) { return; }
+    if (!rect || (!rect.width && !rect.height)) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ai-quote-fly";
+    btn.textContent = "❝ " + t("quoteSelection");
+    btn.title = t("quoteMsg");
+    // preventDefault 保住选区，不然 mousedown 一瞬就把选区收起来了
+    btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setQuote(p.role, p.text, { sel: true });
+      try { window.getSelection().removeAllRanges(); } catch (_) {}
+    });
+    document.body.appendChild(btn);
+    const w = btn.offsetWidth || 92, h = btn.offsetHeight || 26;
+    let left = rect.left + rect.width / 2 - w / 2;
+    let top = rect.top - h - 6;
+    if (top < 6) top = rect.bottom + 6;
+    left = Math.max(6, Math.min(left, window.innerWidth - w - 6));
+    btn.style.left = Math.round(left) + "px";
+    btn.style.top = Math.round(top) + "px";
+    _selBtn = btn;
+  }
+  function bindScrollStick() {
+    const box = document.getElementById("ai-messages");
+    if (!box || box.dataset.stickBound) return;
+    box.dataset.stickBound = "1";
+    box.addEventListener("scroll", () => {
+      _stickBottom = isNearBottom(box);
+      updateJumpBtn(false);
+    }, { passive: true });
+    const btn = document.getElementById("ai-jump-bottom");
+    if (btn) btn.addEventListener("click", () => {
+      _stickBottom = true;
+      box.scrollTop = box.scrollHeight;
+      btn.classList.remove("bump");
+      updateJumpBtn(false);
+    });
+    // 选中文字 → 浮出「引用选中」按钮；点空白/滚动/再选就收起来
+    box.addEventListener("mouseup", (ev) => {
+      // 点引用按钮本身时不要又弹浮标（它自己会处理）
+      if (ev.target && ev.target.closest && ev.target.closest(".ai-quote-btn")) return;
+      setTimeout(showSelBtn, 10);
+    });
+    box.addEventListener("mousedown", hideSelBtn);
+    box.addEventListener("scroll", hideSelBtn, { passive: true });
+    // 点面板外/其他位置也收起浮标（选区已失效）
+    document.addEventListener("mousedown", (ev) => {
+      if (_selBtn && ev.target !== _selBtn) hideSelBtn();
+    }, true);
+    document.addEventListener("selectionchange", () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) hideSelBtn();
+    });
+  }
 
   /* ── 已读标记：localStorage 记每个 session 最后查看时间，历史列表据此显示未读红点 ── */
   function readTs(file) {
@@ -296,6 +501,7 @@
         <div class="ai-session-list hidden" id="ai-session-list"></div>
         <div class="ai-session-list hidden" id="ai-rollback-list"></div>
         <div class="ai-messages" id="ai-messages" data-empty="${t("noHistory")}"></div>
+        <button class="ai-jump-bottom hidden" id="ai-jump-bottom" title="${t("jumpBottom")}">↓</button>
         <div class="ai-bg-drawer hidden" id="ai-bg-drawer">
           <textarea id="ai-bg-text" placeholder="${t("bgPlaceholder")}"></textarea>
           <div class="bar">
@@ -344,6 +550,13 @@
         <button class="ai-tool-btn" id="ai-settings" title="${t("settings")}">⚙️ <span>${t("settings")}</span></button>
       </div>
       <div class="ai-input-area">
+        <div class="ai-quote-preview hidden" id="ai-quote-preview">
+          <div class="ai-quote-preview-body">
+            <div class="ai-quote-preview-label"></div>
+            <div class="ai-quote-preview-text"></div>
+          </div>
+          <button class="ai-quote-preview-x" id="ai-quote-preview-x" title="${t("close")}">✕</button>
+        </div>
         <div class="ai-input-wrap">
           <div class="ai-input" id="ai-input" contenteditable="true"
                data-placeholder="${t("inputPlaceholder")}"></div>
@@ -355,10 +568,12 @@
       </div>
       <div class="ai-resize" id="ai-resize" title="拖拽调整大小"></div>`;
     document.body.appendChild(panel);
+    bindScrollStick();
 
     fab.addEventListener("click", togglePanel);
     document.getElementById("ai-close").addEventListener("click", togglePanel);
     document.getElementById("ai-send").addEventListener("click", sendMessage);
+    document.getElementById("ai-quote-preview-x").addEventListener("click", clearQuote);
     document.getElementById("ai-abort").addEventListener("click", abortChat);
     document.getElementById("ai-new").addEventListener("click", newAgent);
     document.getElementById("ai-rollback").addEventListener("click", toggleRollbackList);
@@ -493,7 +708,8 @@
     setStreaming(false);
     disconnectSSE();
     const msgs = document.getElementById("ai-messages");
-    if (msgs) msgs.innerHTML = "";
+    if (msgs) { msgs.innerHTML = ""; msgs.dataset.histSig = ""; }
+    _stickBottom = true;
     const slist = document.getElementById("ai-session-list");
     if (slist) slist.classList.add("hidden");
     loadAgentLabel();
@@ -536,7 +752,7 @@
       div.className = "ai-compacting";
       div.textContent = "⏳ " + t("compacting");
       box.appendChild(div);
-      box.scrollTop = box.scrollHeight;
+      autoScroll(box);
     });
     _es.addEventListener("compaction_end", (e) => {
       const box = document.getElementById("ai-messages");
@@ -668,7 +884,7 @@
     div.className = "ai-thinking";
     div.innerHTML = '<div class="ai-thinking-title">💭 ' + t("thinking") + '</div><div class="ai-thinking-body"></div>';
     box.appendChild(div);
-    box.scrollTop = box.scrollHeight;
+    autoScroll(box);
     _thinkEl = div;
   }
   function appendThinking(delta) {
@@ -678,8 +894,7 @@
     body.textContent = _thinkText;
     // 固定小窗内自动滚到底部，始终显示最新思考内容（overflow hidden 无滚动条）
     body.scrollTop = body.scrollHeight;
-    const box = document.getElementById("ai-messages");
-    box.scrollTop = box.scrollHeight;
+    autoScroll();
   }
   function hideThinking() {
     if (_thinkEl) { _thinkEl.remove(); _thinkEl = null; }
@@ -861,22 +1076,47 @@
     }
     return out.join("");
   }
-  function addBubble(role, html) {
+  // 给气泡挂「引用」按钮（幂等：流式重渲染会清掉 innerHTML，需补回）
+  function attachQuoteBtn(div, role) {
+    if (!div || div.querySelector(".ai-quote-btn")) return;
+    const qb = document.createElement("button");
+    qb.type = "button";
+    qb.className = "ai-quote-btn";
+    qb.textContent = "❝";
+    qb.title = t("quoteMsg");
+    qb.addEventListener("mousedown", (ev) => ev.preventDefault());  // 保住选区
+    qb.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const sel = selectionInBubble();
+      if (sel && sel.bubble === div) setQuote(role, sel.text, { sel: true });
+      else setQuote(role, bubblePlainText(div));
+    });
+    div.appendChild(qb);
+  }
+  function addBubble(role, html, rawText) {
     const box = document.getElementById("ai-messages");
     const div = document.createElement("div");
     div.className = "ai-bubble " + role;
     div.innerHTML = html;
+    // 存原文（引用时用——比 innerText 干净，不混入按钮字样）
+    if (rawText) div.dataset.rawText = rawText;
+    // 微信式引用按钮：悬停气泡出现 ❝；若已在气泡内选中文字，则只引选中部分
+    attachQuoteBtn(div, role);
     box.appendChild(div);
-    box.scrollTop = box.scrollHeight;
+    // 用户翻历史时不抢滚动，只在贴底时跟随；非贴底时浮标提示有新内容
+    autoScroll(box);
+    updateJumpBtn(true);
     return div;
   }
   function appendDelta(text) {
     if (!_currentBubble) _currentBubble = addBubble("assistant", "");
     const raw = (_currentBubble.getAttribute("data-raw") || "") + text;
     _currentBubble.setAttribute("data-raw", raw);
+    _currentBubble.dataset.rawText = raw;   // 引用时取原文
     _currentBubble.innerHTML = renderMd(raw);
-    const box = document.getElementById("ai-messages");
-    box.scrollTop = box.scrollHeight;
+    attachQuoteBtn(_currentBubble, "assistant");  // 重渲染会去掉按钮，补回
+    autoScroll();
+    updateJumpBtn(false);
   }
   function appendToolCall(name, args) {
     const box = document.getElementById("ai-messages");
@@ -886,14 +1126,26 @@
     div.textContent = "🔧 " + name + "(" + (s.length > 70 ? s.slice(0, 70) + "…" : s) + ")";
     div.title = s;
     box.appendChild(div);
-    box.scrollTop = box.scrollHeight;
+    autoScroll(box);
+    updateJumpBtn(true);
     _currentBubble = null; // 工具调用后开启新气泡
   }
 
   /* ── 历史 ── */
-  // 把历史用户消息里的 [NODE_ASSIST...] 协议原文还原成引用 chip（含多引用），
-  // 而不是把协议原文裸显示出来。用户怎么写的就怎么显示。
+  // 历史用户消息两种协议原文→渲染：
+  //   1. [QUOTE role=assistant]...[/QUOTE]（微信式引用历史消息）→ 引用块
+  //   2. [NODE_ASSIST ...]（引用脑图节点求助）→ 可点击 chip
   function renderUserMsg(text) {
+    let src = text || "";
+    let prefix = "";
+    const mq = src.match(/^\[QUOTE role=([^\]]*)\]([\s\S]*?)\[\/QUOTE\][ \t]*\n?/);
+    if (mq) {
+      prefix = msgQuoteHtml((mq[1] || "assistant").trim(), mq[2].trim());
+      src = src.slice(mq[0].length);
+    }
+    return prefix + renderUserMsgBody(src);
+  }
+  function renderUserMsgBody(text) {
     if (!text || !text.startsWith("[NODE_ASSIST")) return esc(text);
     const lines = text.split("\n");
     const m = lines[0].match(/^\[NODE_ASSIST(?: uid=([^\]]*))?\]\s*用户在节点「([\s\S]*?)」上求助\s*$/);
@@ -936,13 +1188,32 @@
   function loadHistory(force) {
     fetch(api("history")).then((r) => r.json()).then((msgs) => {
       const box = document.getElementById("ai-messages");
-      // 强制模式：清空后重新加载（SSE 重连补历史用，防移动端断线窗口丢消息）
+      if (!msgs || !msgs.length) return;
+      // 内容签名：磁盘历史一模一样就不重渲染。SSE 重连会触发 loadHistory(true)，
+      // 过去直接 innerHTML="" 重建整块消息区 → 每建一条气泡就 scrollTop=底部，
+      // 用户正在往上翻历史时被拽回最下面（本 bug 的根因之一）。
+      const sig = msgs.map((m) => m.role + "\u0001" + (m.text || "").length + "\u0001" + (m.quoted_list ? m.quoted_list.length : 0)).join("\u0002");
+      if (box.dataset.histSig === sig && box.children.length > 0) return;
+      // 非强制模式：已有内容就不动（避免和流式气泡重复）
+      if (!force && box.children.length > 0) return;
+      // 渲染前记住位置：贴底 → 渲染后继续贴底；正在翻历史 → 原位置不动
+      const prevTop = box.scrollTop;
+      const wasBottom = _stickBottom && isNearBottom(box);
       if (force) box.innerHTML = "";
-      if (box.children.length > 0 || !msgs || !msgs.length) return;
       msgs.forEach((m) => {
         if (m.role === "user") addBubble("user", renderUserMsg(m.text));
-        else if (m.role === "assistant" && m.text) addBubble("assistant", renderMd(m.text));
+        else if (m.role === "assistant" && m.text) addBubble("assistant", renderMd(m.text), m.text);
       });
+      box.dataset.histSig = sig;
+      if (wasBottom) {
+        _stickBottom = true;
+        box.scrollTop = box.scrollHeight;
+      } else {
+        // 历史内容未变，scrollTop 可直接回位（上方节点高度没变）
+        box.scrollTop = prevTop;
+        _stickBottom = isNearBottom(box);
+      }
+      updateJumpBtn(false);
     }).catch(() => {});
   }
 
@@ -1052,7 +1323,7 @@
     _pendingBranchLabel = "";  // 已存在的 agent 从后端拿 label
     setStreaming(false);  // 清掉旧 session 的"思考中/中止"UI 残留
     disconnectSSE();
-    document.getElementById("ai-messages").innerHTML = "";
+    clearMessages();
     document.getElementById("ai-session-list").classList.add("hidden");
     loadAgentLabel();
     loadHistory();
@@ -1092,7 +1363,7 @@
       if (!branch) _pendingBranchLabel = "";  // root 用固定文案
       setStreaming(false);  // 清掉旧 session 的"思考中/中止"UI 残留
       disconnectSSE();
-      document.getElementById("ai-messages").innerHTML = "";
+      clearMessages();
       document.getElementById("ai-session-list").classList.add("hidden");
       loadAgentLabel();
       refreshAgents();
@@ -1210,7 +1481,7 @@
       blurPanelFocus();
       setStreaming(false);  // 清掉旧 session 的"思考中/中止"UI 残留
       disconnectSSE();
-      document.getElementById("ai-messages").innerHTML = "";
+      clearMessages();
       document.getElementById("ai-session-list").classList.add("hidden");
       loadAgentLabel();
       refreshAgents();
@@ -1313,7 +1584,9 @@
       // 回滚成功：后端 session 已截断 + 脑图已恢复（SSE mindmap_update 已广播）
       disconnectSSE();
       const box = document.getElementById("ai-messages");
-      box.innerHTML = "";
+      clearMessages();
+      // 回滚的那一轮如果引用了历史消息，把引用块也一并放回（可直接重发）
+      if (res.quote && res.quote.text) setQuote(res.quote.role, res.quote.text);
       document.getElementById("ai-rollback-list").classList.add("hidden");
       // 把目标轮那句话放回输入框（可直接编辑重发）：
       // 用户发了什么就放回什么——引用轮次放回 chip（引用节点已不存在则不放），
@@ -1415,7 +1688,12 @@
         if (q) shown += '<span style="opacity:.75">📎' + esc(q.text.slice(0, 15)) + "…</span>";
       }
     }
-    addBubble("user", shown || (quotes.length ? '📎<span style="opacity:.75">' + esc(quotes[0].text.slice(0, 15)) + "…</span>" : ""));
+    _stickBottom = true;  // 主动发消息 = 用户想看回复，强制回到底部
+    // 微信式引用：把引用的历史消息随本次提问一起发给后端（agent 据此理解“上面那条”）
+    const quote = _pendingQuote ? { role: _pendingQuote.role, text: _pendingQuote.text } : null;
+    const quoteHtml = quote ? msgQuoteHtml(quote.role, quote.text) : "";
+    addBubble("user", quoteHtml + (shown || (quotes.length ? '📎<span style="opacity:.75">' + esc(quotes[0].text.slice(0, 15)) + "…</span>" : "")));
+    clearQuote();   // 引用只跟随一次发送
     const context = quotes.length ? { quoted_nodes: quotes } : null;
     syncMap().then(() => {
       // 确保 SSE 接收通道已建立且连接打开：switchSession/restoreBranch 是异步流程，
@@ -1424,7 +1702,7 @@
       if (!_es || _es.readyState !== 1) connectSSE();
       fetch(api("prompt"), {
         method: "POST", headers: { "Content-Type": "application/json", "X-Lang": lang() },
-        body: JSON.stringify({ message: msg || t("nodeAssistFallback"), context, branch_uid: _currentBranch }),
+        body: JSON.stringify({ message: msg || t("nodeAssistFallback"), context, quote, branch_uid: _currentBranch }),
       }).then((r) => {
         if (!r.ok) {
           return r.text().then((text) => {
@@ -1493,7 +1771,11 @@
       const panel = document.getElementById("ai-panel");
       if (!panel || panel.classList.contains("hidden")) return;
       const tag = (e.target.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "textarea") return; // 面板里的文本域自己处理 Esc
+      if (tag === "input" || tag === "textarea") {
+        // 输入框里：有未发送的消息引用先取消引用，否则交给文本域自己处理 Esc
+        if (_pendingQuote) { e.preventDefault(); e.stopPropagation(); clearQuote(); }
+        return;
+      }
       const ae = document.activeElement;
       // 正在双击编辑节点文字时不抢
       if (ae && ae.closest && ae.closest(".smm-richtext-node-edit-wrap, .smm-node-edit-wrap")) return;
