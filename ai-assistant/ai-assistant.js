@@ -759,6 +759,7 @@
         if (last.errorMessage) addBubble("assistant", "[Error] " + esc(last.errorMessage));
       } catch (_) {}
       setStreaming(false);
+      finalizeLastBubble();
       loadSessionStats();
     });
     // 上下文压缩（pi 上下文满时自动触发）：给用户可见反馈，
@@ -1015,18 +1016,23 @@
     }
     return out.join("\n");
   }
-  function renderMd(text) {
+  function renderMd(text, opts) {
     const s = String(text || "");
-    // 流式安全：``` 围栏未闭合（流式中间态）→ 按纯文本渲染，避免整个块消失闪烁
+    // ``` 围栏未闭合：流式中间态按纯文本渲染（避免块消失闪烁）；
+    // 但 final=true（流结束/历史消息）时必须按 markdown 标准渲染——
+    // 把未闭合的围栏当“延续到结尾的代码块”，否则一旦回复被中断（重启/断流），
+    // 整条消息会降级成 markdown 原文（用户看到源码）。
+    let src = s;
     if ((s.match(/```/g) || []).length % 2 === 1) {
-      return esc(s).replace(/\n/g, "<br>");
+      if (!(opts && opts.final)) return esc(s).replace(/\n/g, "<br>");
+      src = s + "\n```";
     }
     const m = getMd();
-    if (!m) return renderMdFallback(s); // vendor 未加载兜底
+    if (!m) return renderMdFallback(src); // vendor 未加载兜底
     let html;
     // 代码块内容不处理数学/表格：按 ``` 切分，偶数段是普通文本、奇数段是代码
     const math = [];
-    const parts = s.split("```");
+    const parts = src.split("```");
     let out = "";
     for (let i = 0; i < parts.length; i++) {
       if (i % 2 === 1) out += "```" + parts[i] + "```";
@@ -1126,6 +1132,19 @@
     updateJumpBtn(true);
     return div;
   }
+  // 流结束/中断时把最后一个气泡用最终模式重渲染一次：
+  // 流式阶段未闭合的代码围栏当时降级成纯文本，收尾必须恢复成正常的 markdown
+  function finalizeLastBubble() {
+    const box = document.getElementById("ai-messages");
+    if (!box) return;
+    const all = box.querySelectorAll(".ai-bubble.assistant");
+    const el = all[all.length - 1];
+    if (!el) return;
+    const raw = el.getAttribute("data-raw");
+    if (!raw) return;
+    el.innerHTML = renderMd(raw, { final: true });
+    attachQuoteBtn(el, "assistant");
+  }
   function appendDelta(text) {
     if (!_currentBubble) _currentBubble = addBubble("assistant", "");
     const raw = (_currentBubble.getAttribute("data-raw") || "") + text;
@@ -1220,7 +1239,7 @@
       if (force) box.innerHTML = "";
       msgs.forEach((m) => {
         if (m.role === "user") addBubble("user", renderUserMsg(m.text));
-        else if (m.role === "assistant" && m.text) addBubble("assistant", renderMd(m.text), m.text);
+        else if (m.role === "assistant" && m.text) addBubble("assistant", renderMd(m.text, { final: true }), m.text);
       });
       box.dataset.histSig = sig;
       if (wasBottom) {
