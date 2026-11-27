@@ -1016,14 +1016,25 @@
     }
     return out.join("\n");
   }
+  // 只把「独占一行（允许缩进）的 ```」当作代码围栏。
+  // 正文里提到 ``` 符号（如「第 5 个 ```处」、代码里的正则 /```/g）不能算——
+  // 否则整条消息会被误判为未闭合，降级成 markdown 原文（真实踩过的坑）。
+  function fenceUnclosed(s) {
+    let open = false;
+    const lines = String(s || "").split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*```/.test(lines[i])) open = !open;
+    }
+    return open;
+  }
   function renderMd(text, opts) {
     const s = String(text || "");
-    // ``` 围栏未闭合：流式中间态按纯文本渲染（避免块消失闪烁）；
+    // 围栏未闭合：流式中间态按纯文本渲染（避免块消失闪烁）；
     // 但 final=true（流结束/历史消息）时必须按 markdown 标准渲染——
-    // 把未闭合的围栏当“延续到结尾的代码块”，否则一旦回复被中断（重启/断流），
+    // 把未闭合的围栏当「延续到结尾的代码块」，否则一旦回复被中断（重启/断流），
     // 整条消息会降级成 markdown 原文（用户看到源码）。
     let src = s;
-    if ((s.match(/```/g) || []).length % 2 === 1) {
+    if (fenceUnclosed(s)) {
       if (!(opts && opts.final)) return esc(s).replace(/\n/g, "<br>");
       src = s + "\n```";
     }
