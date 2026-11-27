@@ -1,7 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-const API_BASE = process.env.SMM_API_BASE || "http://localhost:8789";
+// 必须与「启动本 agent 的后端」同源：默认由 SMM_PORT 推导本进程端口，
+// 不再硬编码 8789（那是打包版实例，与浏览器在用的实例不是同一个进程，
+// 读接口会命中另一份 _map_state → 看不到用户画布上的编辑）。
+const API_BASE =
+  process.env.SMM_API_BASE || `http://localhost:${process.env.SMM_PORT || "8790"}`;
 const MAP_KEY = process.env.MAP_KEY || "";
 const BRANCH_UID = process.env.BRANCH_UID || "";
 const K = encodeURIComponent(MAP_KEY);
