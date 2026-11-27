@@ -44,7 +44,8 @@
       thinkingLockHint: "锁定后所有新建脑图默认使用当前等级",
       thinkingLocked: "🔒 已锁定 {level}：新建脑图默认用该等级",
       thinkingUnlocked: "🔓 已解锁思考等级",
-      statsTooltip: "当前分支会话累计：输入 / 输出 token（含缓存读）· 费用 · 上下文窗口占用",
+      statsTooltip: "当前分支会话：输入（缓存未命中）/ 输出 / 缓存读 · 总计=三者相加（同 DeepSeek 后台的 token 总量）· 费用 · 上下文窗口占用",
+      statsTotal: "总计",
       statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
       statsMapLabel: "整图",
       statsContext: "上下文",
@@ -137,7 +138,8 @@
       thinkingLockHint: "Locked: new mind maps default to the current level",
       thinkingLocked: "🔒 Locked at {level}: new maps default to it",
       thinkingUnlocked: "🔓 Thinking level unlocked",
-      statsTooltip: "This branch session: input / output tokens (cache reads included) · cost · context window usage",
+      statsTooltip: "This branch: input (cache miss) / output / cache read · total = their sum (same as the token total on the DeepSeek dashboard) · cost · context window usage",
+      statsTotal: "total",
       statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
       statsMapLabel: "map",
       statsContext: "ctx",
@@ -2266,9 +2268,12 @@
   function fmtCost(c) {
     return "$" + (c < 1 ? c.toFixed(4) : c.toFixed(2));
   }
-  function tokenParts(tk, withContext, cu) {
+  function tokenParts(tk, opts) {
+    const o = opts || {};
     const parts = ["↑ " + fmtTokens(tk.input), "↓ " + fmtTokens(tk.output)];
-    if (tk.cacheRead) parts.push("💾 " + fmtTokens(tk.cacheRead));
+    if (tk.cacheRead && !o.hideCache) parts.push("💾 " + fmtTokens(tk.cacheRead));
+    // 总计 = 输入 + 输出 + 缓存读（pi 的 totalTokens）——即 DeepSeek 后台看到的那个总量
+    if (tk.total) parts.push(t("statsTotal") + " " + fmtTokens(tk.total));
     return parts;
   }
   // 左侧：当前分支 agent 的会话用量 + 上下文水位
@@ -2301,7 +2306,7 @@
       el.textContent = "";
       return;
     }
-    const parts = tokenParts(tk);
+    const parts = tokenParts(tk, { hideCache: true });
     if (typeof d.cost === "number" && d.cost > 0) parts.push(fmtCost(d.cost));
     el.textContent = t("statsMapLabel") + " " + parts.join(" · ");
     el.classList.remove("hidden");
