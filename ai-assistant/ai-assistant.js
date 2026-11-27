@@ -44,6 +44,9 @@
       thinkingLockHint: "锁定后所有新建脑图默认使用当前等级",
       thinkingLocked: "🔒 已锁定 {level}：新建脑图默认用该等级",
       thinkingUnlocked: "🔓 已解锁思考等级",
+      statsTooltip: "本会话累计用量：输入 / 输出 token（含缓存读）· 费用 · 上下文窗口占用",
+      statsContext: "上下文",
+      statsEmpty: "尚无用量",
       loading: "加载中…",
       loadFailed: "加载失败",
       configured: "已配置 ✓",
@@ -132,6 +135,9 @@
       thinkingLockHint: "Locked: new mind maps default to the current level",
       thinkingLocked: "🔒 Locked at {level}: new maps default to it",
       thinkingUnlocked: "🔓 Thinking level unlocked",
+      statsTooltip: "Session totals: input / output tokens (cache reads included) · cost · context window usage",
+      statsContext: "ctx",
+      statsEmpty: "No usage yet",
       loading: "Loading…",
       loadFailed: "Load failed",
       configured: "Configured ✓",
@@ -549,6 +555,7 @@
         <button class="ai-tool-btn" id="ai-bg" title="${t("background")}">📝 <span>${t("background")}</span></button>
         <button class="ai-tool-btn" id="ai-settings" title="${t("settings")}">⚙️ <span>${t("settings")}</span></button>
       </div>
+      <div class="ai-stats hidden" id="ai-stats" title="${t("statsTooltip")}"></div>
       <div class="ai-input-area">
         <div class="ai-quote-preview hidden" id="ai-quote-preview">
           <div class="ai-quote-preview-body">
@@ -742,6 +749,7 @@
         if (last.errorMessage) addBubble("assistant", "[Error] " + esc(last.errorMessage));
       } catch (_) {}
       setStreaming(false);
+      loadSessionStats();
     });
     // 上下文压缩（pi 上下文满时自动触发）：给用户可见反馈，
     // 否则压缩会默默占用 5~15s，用户只感觉"这轮怎么这么慢"
@@ -2154,6 +2162,7 @@
       // 加载思考等级（含锁定状态）
       setThinkingLock(d.thinkingLock);
       loadThinkingLevels(d.thinkingLevel || "max");
+      loadSessionStats();
     }).catch(() => {});
   }
   function renderModelOptions(prov) {
@@ -2234,6 +2243,40 @@
     }).catch(() => toast(t("saveFailed")));
   }
 
+  // ── 会话用量（tokens / 费用 / 上下文占用）──
+  // pi 1.x get_session_stats：一次拿到全量累计，面板底部常驻显示。
+  // 上下文 >=80% 变红——给用户一个"该开新会话"的信号，不用等到弹出压缩。
+  function fmtTokens(n) {
+    n = Number(n) || 0;
+    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
+    return String(n);
+  }
+  function renderStats(d) {
+    const el = document.getElementById("ai-stats");
+    if (!el) return;
+    const tk = (d && d.tokens) || null;
+    if (!tk || !(tk.total || tk.input || tk.output)) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      el.classList.remove("warn");
+      return;
+    }
+    const cu = (d && d.contextUsage) || {};
+    const parts = ["↑ " + fmtTokens(tk.input), "↓ " + fmtTokens(tk.output)];
+    if (tk.cacheRead) parts.push("💾 " + fmtTokens(tk.cacheRead));
+    if (typeof d.cost === "number" && d.cost > 0) {
+      parts.push("$" + (d.cost < 1 ? d.cost.toFixed(4) : d.cost.toFixed(2)));
+    }
+    if (cu.percent != null) parts.push(t("statsContext") + " " + cu.percent + "%");
+    el.textContent = parts.join("  ·  ");
+    el.classList.remove("hidden");
+    el.classList.toggle("warn", (cu.percent || 0) >= 80);
+  }
+  function loadSessionStats() {
+    if (!document.getElementById("ai-stats")) return;
+    fetch(api("stats")).then((r) => r.json()).then(renderStats).catch(() => {});
+  }
   function loadThinkingLevels(currentLevel) {
     const sel = document.getElementById("ai-thinking");
     const btn = lockBtn();

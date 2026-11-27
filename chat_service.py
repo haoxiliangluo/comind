@@ -608,7 +608,10 @@ class ChatSession:
         # 分支隔离边界在后端 API 层（get_mindmap/subtree/diff/apply_ops 按
         # branch 过滤）——脑图数据只能经脑图工具读写；read/bash 等文件工具是
         # agent 的通用能力（读代码/跑命令），与脑图分支隔离无关，不能砍。
-        tools = ("read,grep,find,ls,write,edit,bash,"
+        # codemode：模型可写 JS 脚本批量调工具（pi 1.x 内置）。对脑图尤其值：
+        # 一张大图的骨架动辄上万字符，脚本里先过滤/汇总再返回，比多次 tool call
+        # 把全量结果回灌进上下文省一个量级。
+        tools = ("read,grep,find,ls,write,edit,bash,codemode,"
                  "get_mindmap,get_mindmap_diff,get_subtree,get_background,"
                  "get_node_image,update_mindmap,replace_mindmap,web_fetch")
 
@@ -1456,6 +1459,16 @@ class ChatSessionManager:
             self._model_pref[map_key] = {"provider": provider, "modelId": model_id}
             self._save_json(MODELS_PATH, self._model_pref)
         return ok
+
+    # ─── 会话用量统计（pi 1.x get_session_stats）───
+    # 一次 RPC 拿到全量：tokens（含缓存读写）/ cost / contextUsage（上下文占用）。
+    # 前端用它在面板底部显示成本与上下文水位，避免"聊到爆上下文却不知道"。
+    def get_session_stats(self, map_key: str, branch_uid: str = "") -> dict:
+        sess = self.get_or_spawn(map_key, branch_uid)
+        ev = self._rpc_request(sess, {"type": "get_session_stats"})
+        if not ev or not ev.get("success"):
+            return {}
+        return ev.get("data") or {}
 
     def get_thinking_levels(self, map_key: str, branch_uid: str = "") -> dict:
         """Get available thinking levels for the current model."""

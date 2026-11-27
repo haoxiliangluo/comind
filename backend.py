@@ -600,6 +600,12 @@ def api_chat_model(map_key: str, body: ModelBody, branch: str = ""):
 class ThinkingBody(BaseModel):
     level: str
 
+@app.get("/api/chat/{map_key}/stats")
+def api_chat_stats(map_key: str, branch: str = ""):
+    """会话用量：tokens / cost / 上下文占用（pi 1.x get_session_stats）。"""
+    _check_map_key(map_key)
+    return chat_manager.get_session_stats(map_key, branch)
+
 @app.get("/api/chat/{map_key}/thinking_levels")
 def api_chat_thinking_levels(map_key: str, branch: str = ""):
     _check_map_key(map_key)
