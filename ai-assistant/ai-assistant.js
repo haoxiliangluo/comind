@@ -2290,7 +2290,11 @@
     const cu = (d && d.contextUsage) || {};
     const parts = tokenParts(tk);
     if (typeof d.cost === "number" && d.cost > 0) parts.push(fmtCost(d.cost));
-    if (cu.percent != null) parts.push(t("statsContext") + " " + cu.percent + "%");
+    if (cu.percent != null) {
+      // pi 返回的是原始浮点（29.635299999999997），格式化后再显示
+      const pct = Number(cu.percent);
+      parts.push(t("statsContext") + " " + pct.toFixed(1).replace(/\.0$/, "") + "%");
+    }
     el.textContent = parts.join("  ·  ");
     el.classList.remove("hidden");
     // 上下文吃满前给信号：>=80% 变红，提醒开新会话或压缩

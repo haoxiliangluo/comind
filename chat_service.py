@@ -530,6 +530,11 @@ def usage_from_session_file(path: str) -> dict:
                 msg = ev.get("message")
                 u = msg.get("usage") if isinstance(msg, dict) else None
                 if not isinstance(u, dict):
+                    # compaction / branch summary 条目把 usage 放在顶层：
+                    # 一次压缩要重读整个上下文（实测 pnc_nav input 896k），
+                    # 漏了它就会比 RPC 的 get_session_stats 少一大块
+                    u = ev.get("usage")
+                if not isinstance(u, dict):
                     continue
                 for k, src in (("input", "input"), ("output", "output"),
                                ("cacheRead", "cacheRead"), ("cacheWrite", "cacheWrite"),
