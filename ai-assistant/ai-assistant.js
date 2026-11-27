@@ -2291,9 +2291,8 @@
     const parts = tokenParts(tk);
     if (typeof d.cost === "number" && d.cost > 0) parts.push(fmtCost(d.cost));
     if (cu.percent != null) {
-      // pi 返回的是原始浮点（29.635299999999997），格式化后再显示
-      const pct = Number(cu.percent);
-      parts.push(t("statsContext") + " " + pct.toFixed(1).replace(/\.0$/, "") + "%");
+      // pi 返回原始浮点（29.635299999999997），固定显示两位小数
+      parts.push(t("statsContext") + " " + Number(cu.percent).toFixed(2) + "%");
     }
     el.textContent = parts.join("  ·  ");
     el.classList.remove("hidden");
