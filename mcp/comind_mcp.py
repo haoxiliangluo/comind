@@ -4,11 +4,11 @@
 设计要点：
 - **零依赖**：只用 Python 标准库，stdio + 换行分隔的 JSON-RPC，不需要 pip install。
 - **薄转发**：所有操作转发给本机 comind 服务（默认 127.0.0.1:8790），脑图读写逻辑只有一份。
-- **只读开关**：COMIND_MCP_READONLY=1 时不暴露 update_mindmap，适合"只想让外部 AI 查资料"的场景。
+- **只读 + 委派**：本 server 不暴露任何写工具。改图统一通过 `ask_agent` 交给脑图里的
+  AI 助理执行——外部 AI 看得见、改不了，写入留在助理的会话里可追溯。
 
 环境变量：
 - SMM_API_BASE / SMM_PORT   连哪个 comind 服务（默认 http://127.0.0.1:8790）
-- COMIND_MCP_READONLY=1     只读模式（隐藏写工具）
 - COMIND_MCP_TIMEOUT        单次请求超时秒数（默认 120）
 
 用法（客户端配置里 command 直接指向本文件）：
@@ -26,14 +26,13 @@ API_BASE = (
     os.environ.get("SMM_API_BASE")
     or "http://127.0.0.1:" + os.environ.get("SMM_PORT", "8790")
 ).rstrip("/")
-READONLY = os.environ.get("COMIND_MCP_READONLY", "").strip().lower() in ("1", "true", "yes", "on")
 TIMEOUT = float(os.environ.get("COMIND_MCP_TIMEOUT", "120"))
 SERVER_NAME = "comind"
 SERVER_VERSION = "1.0.0"
 
 
 # ─── HTTP 转发 ────────────────────────────────────────────────────────────────
-def _http(method: str, path: str, body: dict | None = None) -> str:
+def _http(method: str, path: str, body: dict | None = None, timeout: float | None = None) -> str:
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -41,7 +40,7 @@ def _http(method: str, path: str, body: dict | None = None) -> str:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(API_BASE + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as resp:
             return resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:1200]
@@ -104,20 +103,36 @@ def tool_get_background(args: dict) -> str:
     return _http("GET", "/api/background" + _q(name=mk))
 
 
-def tool_update_mindmap(args: dict) -> str:
-    if READONLY:
-        return json.dumps({"error": "本 MCP server 运行在只读模式（COMIND_MCP_READONLY=1），不能改图"}, ensure_ascii=False)
+def tool_list_agents(args: dict) -> str:
+    """列出这张图的 AI 助理（root + 各分支），ask_agent 的 branch_uid 从这里来。"""
     mk = _need(args, "map_key")
-    ops = (args or {}).get("ops")
     if not mk:
         return json.dumps({"error": "缺少 map_key"}, ensure_ascii=False)
-    if not isinstance(ops, list) or not ops:
-        return json.dumps({"error": "ops 必须是非空数组"}, ensure_ascii=False)
-    return _http("POST", "/api/mindmap/apply_ops", {
-        "key": mk,
-        "ops": ops,
-        "branch_uid": (args.get("branch_uid") or "").strip(),
-    })
+    return _http("GET", "/api/chat/%s/agents" % urllib.parse.quote(mk))
+
+
+def tool_ask_agent(args: dict) -> str:
+    """把任务交给某个节点助理执行（它可以改图），同步等它跑完并返回回复。"""
+    mk = _need(args, "map_key")
+    task = _need(args, "task") or _need(args, "message")
+    if not mk or not task:
+        return json.dumps({"error": "需要 map_key 和 task"}, ensure_ascii=False)
+    try:
+        wait = float(args.get("timeout") or 300)
+    except (TypeError, ValueError):
+        wait = 300.0
+    wait = max(30.0, min(wait, 1800.0))
+    return _http(
+        "POST",
+        "/api/agent/task",
+        {
+            "map_key": mk,
+            "message": task,
+            "branch_uid": (args.get("branch_uid") or "").strip(),
+            "timeout": wait,
+        },
+        timeout=wait + 60.0,  # HTTP 超时要比任务超时宽，否则协议层先断
+    )
 
 
 # ─── 工具清单（MCP 标准 JSON Schema）──────────────────────────────────────────
@@ -185,31 +200,40 @@ def _tools() -> list[dict]:
                 "additionalProperties": False,
             },
         },
-    ]
-    if not READONLY:
-        tools.append({
-            "name": "update_mindmap",
+        {
+            "name": "list_agents",
             "description": (
-                "增量修改脑图（不重写整棵树）。ops 支持的 action："
-                "update_text{uid,text}｜add{parent_uid,text,children?,index?,ref?}｜"
-                "delete{uid}｜move{uid,new_parent_uid,index?}｜set_image{uid,source}。"
-                "add 可带 ref 供后续 op 用 parent_ref 引用。返回 {applied, errors, created}。"
-                "改图前先 get_mindmap 拿最新 uid，避免操作失效节点。"
+                "列出这张脑图上的所有 AI 助理（root + 各节点分支）：branch_uid、分支名、"
+                "是否正在回复、是否聊过。ask_agent 的 branch_uid 从这里取。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"map_key": {"type": "string", "description": "脑图文件名"}},
+                "required": ["map_key"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "ask_agent",
+            "description": (
+                "把任务交给脑图里的 AI 助理执行（同步等待，助理可以调研、思考并**直接改图**），"
+                "返回它的回复文本 + 用到的工具 + 耗时。这是**唯一的写入途径**：外部客户端自己不能改图。"
+                "branch_uid 省略 = 整张图的 root 助理；指定则在那条分支上干活。"
+                "适合：“把这张图的 X 分支整理成 Y” 这类需要调用脑图工具的任务。"
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "map_key": {"type": "string", "description": "脑图文件名"},
-                    "ops": {"type": "array", "items": {"type": "object"}, "description": "操作数组"},
-                    "branch_uid": {
-                        "type": "string",
-                        "description": "限定只能改该分支内的节点；省略=可改整张图（root 权限）",
-                    },
+                    "task": {"type": "string", "description": "要助理做的事（自然语言，它会看脑图上下文）"},
+                    "branch_uid": {"type": "string", "description": "交给哪个节点助理（来自 list_agents）；省略=root"},
+                    "timeout": {"type": "number", "description": "最长等待秒数，默认 300，上限 1800"},
                 },
-                "required": ["map_key", "ops"],
+                "required": ["map_key", "task"],
                 "additionalProperties": False,
             },
-        })
+        },
+    ]
     return tools
 
 
@@ -219,7 +243,8 @@ HANDLERS = {
     "get_mindmap": tool_get_mindmap,
     "get_subtree": tool_get_subtree,
     "get_background": tool_get_background,
-    "update_mindmap": tool_update_mindmap,
+    "list_agents": tool_list_agents,
+    "ask_agent": tool_ask_agent,
 }
 
 
@@ -245,9 +270,10 @@ def handle(req: dict) -> dict | None:
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
-                "CoMind 脑图服务器。先用 list_maps 拿 map_key；"
-                "找节点用 search_nodes（可按名字搜），再 get_subtree 展开；"
-                "改图用 update_mindmap 的增量 ops。数据来自本机 CoMind，读写都会落盘。"
+                "CoMind 脑图服务器（**只读 + 委派**）。你无法直接改图：写入统一交给脑图里的 AI 助理。\n"
+                "流程：list_maps 拿 map_key → search_nodes / get_mindmap 定位节点 → "
+                "需要改图或需要判断时，用 list_agents 找到合适的助理，ask_agent 把任务交给它执行，"
+                "它会用自己的脑图工具改图并回复你结果。"
             ),
         })
     if method in ("notifications/initialized", "notifications/cancelled"):

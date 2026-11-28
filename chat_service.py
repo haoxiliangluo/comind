@@ -855,6 +855,9 @@ class ChatSessionManager:
         self._mapping = self._load_mapping()
         # per-map 写锁：同一脑图的 apply_ops/apply_map 串行化，防多 agent 并发写互相覆盖
         self._write_locks: dict[str, threading.Lock] = {}
+        # per-agent 任务锁：外部（MCP 客户端）同步委派时，同一助理同时只接一单，
+        # 避免和网页端用户 / 另一个外部客户端抢同一个会话
+        self._task_locks: dict[str, threading.Lock] = {}
         self._model_pref: dict[str, dict] = self._load_json(MODELS_PATH)
         # 思考等级锁定：{locked: bool, level: str}。锁定后新 spawn 的会话用它作为 --thinking
         self._thinking_lock: dict = self._load_thinking_lock()
@@ -1528,6 +1531,77 @@ class ChatSessionManager:
         if not (tk["total"] or tk["input"]):
             return {}
         return {"tokens": tk, "cost": part["cost"], "sessionSource": "file"}
+
+    # ─── 外部委派（MCP 客户端 → 节点助理）───
+    # 外部 AI（Codex/Copilot）只读脑图，写入交给这里：把任务发给指定分支的助理，
+    # 等它跑完一轮，把回复文本 + 用到的工具 + 耗时回传。
+    def run_task(self, map_key: str, branch_uid: str, message: str,
+                 timeout: float = 300, lang: str | None = None) -> dict:
+        """同步委派给某个分支的 AI 助理，返回本轮回复（可包含它自己改的图）。"""
+        skey = session_key(map_key, branch_uid)
+        if not message or not message.strip():
+            return {"error": "message 不能为空"}
+        lock = self._task_locks.setdefault(skey, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return {"error": "该助理正在处理另一个外部任务，稍后再试", "busy": True}
+        try:
+            sess = self.get_or_spawn(map_key, branch_uid)
+            if getattr(sess, "_in_turn", False):
+                return {"error": "该助理正在回复中（网页端或其他任务），稍后再试", "busy": True}
+            q = sess.subscribe()
+            started = time.time()
+            parts: list[str] = []
+            tools: list[str] = []
+            done = False
+            try:
+                self.prompt(map_key, message, None, lang=lang, branch_uid=branch_uid)
+                deadline = started + max(10.0, float(timeout or 300))
+                while True:
+                    remain = deadline - time.time()
+                    if remain <= 0:
+                        break
+                    try:
+                        line = q.get(timeout=min(remain, 5.0))
+                    except Empty:
+                        # 队列空不代表结束；靠 _in_turn 兜底（已开跑又已结束 = 完成）
+                        if not getattr(sess, "_in_turn", False) and (time.time() - started) > 2:
+                            done = True
+                        if done:
+                            break
+                        continue
+                    if line is None:
+                        break
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    et = ev.get("type")
+                    if et == "message_update":
+                        d = ev.get("assistantMessageEvent") or {}
+                        if d.get("type") == "text_delta":
+                            parts.append(d.get("delta") or "")
+                    elif et == "tool_execution_start":
+                        tools.append(ev.get("toolName") or "")
+                    elif et in ("agent_end", "agent_settled"):
+                        done = True
+                        break
+            finally:
+                sess.unsubscribe(q)
+            label = "root"
+            if branch_uid:
+                label = _branch_label(map_key, branch_uid, self._map_state.get(map_key))
+            return {
+                "ok": True,
+                "map_key": map_key,
+                "branch_uid": branch_uid,
+                "agent": label,
+                "done": done,
+                "elapsed_sec": round(time.time() - started, 1),
+                "reply": "".join(parts).strip(),
+                "tools_used": tools,
+            }
+        finally:
+            lock.release()
 
     def get_map_stats(self, map_key: str) -> dict:
         """整图用量：当前 mapping 里该图**所有分支**会话累加。

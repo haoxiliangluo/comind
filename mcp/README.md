@@ -2,13 +2,15 @@
 
 把 CoMind 脑图能力暴露成 **[MCP](https://modelcontextprotocol.io)** 工具，让本机任意 MCP 客户端（Codex CLI / GitHub Copilot / Claude Desktop / Cursor…）直接读写脑图。
 
-这样你不再需要「在 Codex 里写好答案，再复制粘贴进脑图」——Codex 自己就能查节点、读子树、改结构。
+这样你不再需要「在 Codex 里写好答案，再复制粘贴进脑图」——Codex 自己就能查节点、读子树，
+并把要改的活儿**交给脑图里的 AI 助理**去改。
 
 ## 特点
 
 - **零依赖**：只用 Python 标准库，不需要 `pip install mcp`
 - **薄转发**：所有操作打到本机 comind 服务（默认 `127.0.0.1:8790`），脑图逻辑只有一份
-- **只读开关**：`COMIND_MCP_READONLY=1` 时隐藏 `update_mindmap`
+- **只读 + 委派**：本 server **不暴露任何写工具**。外部 AI 看得见、改不了；改图统一走
+  `ask_agent` 交给脑图里的助理执行，写入留在助理的会话里可追溯
 
 ## 工具
 
@@ -19,16 +21,29 @@
 | `get_mindmap` | ✅ | 骨架（全部节点 + #uid，文本截断 60 字），大图导航入口 |
 | `get_subtree` | ✅ | 某个 uid 的完整子树（不截断），含面包屑路径 |
 | `get_background` | ✅ | 这张脑图的背景说明（主题/上下文/目标） |
-| `update_mindmap` | ❌ | 增量改图：`update_text` / `add` / `delete` / `move` / `set_image` |
+| `list_agents` | ✅ | 列这张图上的 AI 助理（root + 各分支节点），给出 `branch_uid` |
+| `ask_agent` | 委派 | **唯一的写入途径**：把任务交给指定助理执行（它可调研、思考、直接改图），同步返回回复 |
 
-### 写入语义（重要）
+### 为什么写入要绕一层
 
-`update_mindmap` 的 `branch_uid` 参数决定写入范围：
+外部 AI（Codex/Copilot）只拿到只读工具，**改不了脑图**。需要改的时候调 `ask_agent`，
+由 CoMind 里的节点助理用自己的脑图工具执行：
 
-- **省略 `branch_uid`** → 等价 root 权限，可改整张脑图（默认，适合你在终端里主动派活）
-- **传 `branch_uid`** → 只能改该分支子树内的节点，越界操作报错
+```
+Codex: search_nodes("Q2 分支") → get_subtree(uid)
+     → ask_agent(branch_uid, "把这里的结论整理成测试清单并写进子节点")
+     ← 助理改完图，返回它改了什么
+```
 
-CoMind 内部的分支 agent 用的是后一种（后端强制注入），所以网页端的隔离不受这个 MCP 影响。
+好处：写入始终发生在助理自己的分支会话里（有隔离、有历史、网页端能看到），外部客户端
+不会绕过隔离直接改数据。
+
+### ask_agent 的行为
+
+- `branch_uid` 省略 → 交给这张图的 **root 助理**（视野=整张图）
+- 指定 `branch_uid` → 交给那条分支的助理（它只能改自己分支，隔离与网页端一致）
+- 同步等待：助理跑完一轮才返回（默认超时 300 秒，可传 `timeout`）
+- 同一助理同时只接一个外部任务；若它正在网页端回复，会返回 `busy` 让你重试
 
 ## 客户端配置
 
@@ -98,7 +113,6 @@ pi mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
 |---|---|---|
 | `SMM_API_BASE` | `http://127.0.0.1:8790` | comind 服务地址（优先于 `SMM_PORT`） |
 | `SMM_PORT` | `8790` | 只给端口时的写法 |
-| `COMIND_MCP_READONLY` | 空 | `1`/`true` 时隐藏 `update_mindmap` |
 | `COMIND_MCP_TIMEOUT` | `120` | 单次请求超时（秒），大图可能较慢 |
 
 ## 手工验证

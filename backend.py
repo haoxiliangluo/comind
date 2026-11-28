@@ -514,6 +514,25 @@ def api_chat_prompt(map_key: str, body: ChatPromptBody, request: Request):
     chat_manager.prompt(map_key, body.message, body.context, lang=lang, branch_uid=body.branch_uid, quote=body.quote)
     return {"status": "ok"}
 
+class AgentTaskBody(BaseModel):
+    map_key: str
+    message: str
+    branch_uid: str = ""
+    timeout: float = 300
+
+@app.post("/api/agent/task")
+def api_agent_task(body: AgentTaskBody):
+    """同步委派：外部 AI（MCP 客户端）把任务交给节点 AI 助理执行（含改图）。
+
+    外部只读脑图 → 写入统一由助理代刀，保证隔离与审计（改动都落在助理自己的分支会话里）。
+    """
+    _check_map_key(body.map_key)
+    if not (body.message or "").strip():
+        raise HTTPException(400, "message 不能为空 / message is required")
+    if len(body.message) > 30000:
+        raise HTTPException(400, "消息过长（限 30000 字符） / Message too long")
+    return chat_manager.run_task(body.map_key, body.branch_uid, body.message, timeout=body.timeout)
+
 @app.get("/api/chat/{map_key}/events")
 def api_chat_events(map_key: str, branch: str = ""):
     _check_map_key(map_key)
