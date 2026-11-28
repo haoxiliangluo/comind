@@ -2200,6 +2200,93 @@ def subtree_slim(manager: ChatSessionManager, key: str, uid: str, branch_uid: st
     }
 
 
+# ─── 跨图 / 整图只读（peer read）───
+# 与 agent 自己的分支视野分开：这里**只读磁盘**，不经过 _map_state，
+# 也不提供任何写能力（写仍然只能走 apply_ops / apply，它们限本图本分支）。
+# 用途：agent 想参考别的分支 / 别的脑图做判断时，读一份不会脏的副本。
+
+def disk_root(map_key: str) -> dict | None:
+    """从磁盘读脑图根节点（只读）。文件不存在/解析失败返回 None。"""
+    if not map_key or not map_key.endswith(".smm.json"):
+        return None
+    fpath = Path(PROJECT_CWD) / map_key
+    if not fpath.is_file():
+        return None
+    try:
+        doc = json.loads(fpath.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("peek read %s failed: %s", map_key, exc)
+        return None
+    return _state_root(doc.get("mindMapData") or {})
+
+
+def peek_outline(map_key: str, branch_uid: str = "") -> dict:
+    """只读骨架：整张图（或其中某个分支子树）。跨图、跨分支都走这里。"""
+    root = disk_root(map_key)
+    if not isinstance(root, dict):
+        return {"error": f"脑图 {map_key} 不存在或无法读取（先用 list_maps 确认文件名）"}
+    scope = _extract_branch_root(root, branch_uid) if branch_uid else root
+    if not isinstance(scope, dict):
+        return {"error": f"分支 {branch_uid} 在 {map_key} 中不存在"}
+    label = _strip_html(scope.get("data", {}).get("text", "")) or "(空)"
+    return {
+        "mode": "outline",
+        "readonly": True,
+        "map_key": map_key,
+        "scope": "branch" if branch_uid else "map",
+        "branch_uid": branch_uid or "",
+        "node_count": len(_index_by_uid(scope)),
+        "tree": slim_tree(scope, text_limit=60, note_limit=-1, show_child_count=True),
+        "hint": f"只读视图（{map_key} / {label}）。定位到目标节点后用 get_subtree(uid, map_key=...) 拿完整内容；这里的内容不能修改。",
+    }
+
+
+def peek_subtree(map_key: str, uid: str, branch_uid: str = "") -> dict:
+    """只读详细子树（跨图 / 跨分支）。与 subtree_slim 输出格式一致。"""
+    root = disk_root(map_key)
+    if not isinstance(root, dict):
+        return {"error": f"脑图 {map_key} 不存在或无法读取"}
+    scope = _extract_branch_root(root, branch_uid) if branch_uid else root
+    if not isinstance(scope, dict):
+        return {"error": f"分支 {branch_uid} 在 {map_key} 中不存在"}
+    node = _index_by_uid(scope).get(uid)
+    if node is None:
+        return {"error": f"uid {uid} 不在 {map_key} 的该范围内（重新调 get_mindmap 拿最新骨架）"}
+    path = _find_path(scope, uid) or []
+    self_text = _strip_html(node.get("data", {}).get("text", "")) or "(空)"
+    return {
+        "uid": uid,
+        "readonly": True,
+        "map_key": map_key,
+        "path": " > ".join([p for p in path] + [self_text]),
+        "node_count": len(_index_by_uid(node)),
+        "tree": slim_tree(node, text_limit=0, note_limit=500),
+    }
+
+
+def list_readable_maps() -> list[dict]:
+    """列出可读的脑图文件：文件名 + 节点数（只读跨图时用来确认目标）。"""
+    out = []
+    base = Path(PROJECT_CWD)
+    if not base.is_dir():
+        return out
+    for fpath in sorted(base.glob("*.smm.json")):
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        root = disk_root(fpath.name)
+        nodes = len(_index_by_uid(root)) if isinstance(root, dict) else 0
+        out.append({
+            "map_key": fpath.name,
+            "nodes": nodes,
+            "size_kb": round(st.st_size / 1024),
+            "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+        })
+    out.sort(key=lambda m: -m["nodes"])
+    return out
+
+
 def _state_root(current):
     """从 _map_state 值中安全取根节点树。
 

@@ -45,11 +45,44 @@ export default function (pi: ExtensionAPI) {
     name: "get_mindmap",
     label: "Get Mindmap Outline",
     description:
-      "获取脑图的骨架结构：全部节点（含 #uid），文本截断到 60 字符、备注只显示〔含备注〕标记。修改脑图前先调本工具拿最新 uid。若你绑定分支，返回的只是你分支（分支根及其子孙）的骨架；需要分支内某节点完整文本/备注时调 get_subtree(uid)。",
-    parameters: Type.Object({}),
-    async execute() {
+      "获取脑图的骨架结构：全部节点（含 #uid），文本截断到 60 字符、备注只显示〔含备注〕标记。修改脑图前先调本工具拿最新 uid。" +
+      "默认只返回你绑定的分支（分支根及其子孙）。" +
+      "scope=\"map\" 可看本图整图（**只读**，用于参考其他分支）；map_key 可看其他脑图（**只读**，先调 list_maps 确认文件名）。" +
+      "只读视图一律不能写入——改图仍然只能改你自己的分支。需要完整文本/备注时调 get_subtree(uid)。",
+    parameters: Type.Object({
+      scope: Type.Optional(Type.String({
+        description: "读取范围：省略=branch（你绑定的分支）；map=本图整图（只读）",
+      })),
+      map_key: Type.Optional(Type.String({
+        description: "跨脑图只读：目标脑图文件名（如 ros.smm.json），先用 list_maps 确认。跨图一律只读",
+      })),
+    }),
+    async execute(_toolCallId: string, params: { scope?: string; map_key?: string }) {
+      const target = String((params && params.map_key) || "").trim();
+      const scope = String((params && params.scope) || "").trim();
+      if (target && target !== MAP_KEY) {
+        const raw = await apiFetch(`/api/mindmap/peek?key=${encodeURIComponent(target)}`);
+        return { content: [{ type: "text" as const, text: truncate(raw, 16000) }], details: {} };
+      }
+      if (scope === "map") {
+        const raw = await apiFetch(`/api/mindmap/peek?key=${K}`);
+        return { content: [{ type: "text" as const, text: truncate(raw, 16000) }], details: {} };
+      }
       const raw = await apiFetch(`/api/mindmap/outline?key=${K}&branch=${B}`);
       return { content: [{ type: "text" as const, text: truncate(raw, 16000) }], details: {} };
+    },
+  });
+
+  // Tool 1b: list_maps — 跨图只读前先确认目标文件名
+  pi.registerTool({
+    name: "list_maps",
+    label: "List Mindmaps",
+    description:
+      "列出本机可读的脑图文件（文件名 + 节点数 + 修改时间），供 get_mindmap/get_subtree 的 map_key 参数使用。仅只读查看，不能切换当前工作图。",
+    parameters: Type.Object({}),
+    async execute() {
+      const raw = await apiFetch(`/api/maps`);
+      return { content: [{ type: "text" as const, text: truncate(raw, 8000) }], details: {} };
     },
   });
 
@@ -60,9 +93,19 @@ export default function (pi: ExtensionAPI) {
     description:
       "获取指定节点（uid）的完整子树：面包屑路径 + 完整文本和备注（不截断）。若你绑定分支，uid 必须是你分支内的节点（分支根或其后代），分支外的 uid 会被拒绝。脑图很大时先用 get_mindmap 拿骨架定位，再调本工具展开目标分支细节。",
     parameters: Type.Object({
-      uid: Type.String({ description: "目标节点 uid（来自 get_mindmap / get_mindmap_diff 的 #uid，须在你的分支内）" }),
+      uid: Type.String({ description: "目标节点 uid（来自 get_mindmap / get_mindmap_diff 的 #uid）" }),
+      map_key: Type.Optional(Type.String({
+        description: "跨脑图/整图只读：目标脑图文件名（省略则在你绑定的分支内查找，受分支权限约束）",
+      })),
     }),
-    async execute(_toolCallId: string, params: { uid: string }) {
+    async execute(_toolCallId: string, params: { uid: string; map_key?: string }) {
+      const target = String((params && params.map_key) || "").trim();
+      if (target && target !== MAP_KEY) {
+        const raw = await apiFetch(
+          `/api/mindmap/peek_subtree?key=${encodeURIComponent(target)}&uid=${encodeURIComponent(params.uid)}`,
+        );
+        return { content: [{ type: "text" as const, text: truncate(raw, 16000) }], details: {} };
+      }
       const raw = await apiFetch(`/api/mindmap/subtree?key=${K}&uid=${encodeURIComponent(params.uid)}&branch=${B}`);
       return { content: [{ type: "text" as const, text: truncate(raw, 16000) }], details: {} };
     },

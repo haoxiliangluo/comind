@@ -755,6 +755,29 @@ def api_mindmap_node_image(key: str = Query(...), uid: str = Query(...), branch:
         raise HTTPException(400, result["error"])
     return result
 
+@app.get("/api/mindmap/peek")
+def api_mindmap_peek(key: str = Query(...), branch: str = ""):
+    """跨图/整图**只读**骨架：直读磁盘，不依赖前端 _map_state，不提供写能力。"""
+    _check_map_key(key)
+    result = chat_service.peek_outline(key, branch)
+    if "error" in result:
+        raise HTTPException(400, result["error"])
+    return result
+
+@app.get("/api/mindmap/peek_subtree")
+def api_mindmap_peek_subtree(key: str = Query(...), uid: str = Query(...), branch: str = ""):
+    """跨图/跨分支**只读**详细子树。"""
+    _check_map_key(key)
+    result = chat_service.peek_subtree(key, uid, branch)
+    if "error" in result:
+        raise HTTPException(400, result["error"])
+    return result
+
+@app.get("/api/maps")
+def api_maps():
+    """可读脑图清单（文件名 + 节点数）；给 agent 的 list_maps 工具用。"""
+    return {"maps": chat_service.list_readable_maps()}
+
 @app.get("/api/mindmap/diff")
 def api_mindmap_diff(key: str = Query(...), branch: str = ""):
     _check_map_key(key)
