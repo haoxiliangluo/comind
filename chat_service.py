@@ -2287,6 +2287,50 @@ def list_readable_maps() -> list[dict]:
     return out
 
 
+def search_nodes(query: str, map_key: str = "", limit: int = 20) -> dict:
+    """按文本搜索节点（只读）。map_key 为空则搜所有脑图（有上限）。
+
+    用途：只知道节点名字、不知道 uid 时定位（如 Codex “图 B 里找接口字段”）。
+    返回命中节点的 uid / 所在图 / 路径 / 文本片段，供消歧后再用 peek_subtree 展开。
+    """
+    q = (query or "").strip().lower()
+    if not q:
+        return {"error": "query 不能为空"}
+    try:
+        limit = max(1, min(int(limit or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    maps = [map_key] if map_key else [m["map_key"] for m in list_readable_maps()]
+    hits = []
+    scanned = 0
+    for mk in maps:
+        root = disk_root(mk)
+        if not isinstance(root, dict):
+            continue
+        idx = _index_by_uid(root)
+        scanned += len(idx)
+        for uid, node in idx.items():
+            data = node.get("data") if isinstance(node, dict) else None
+            if not isinstance(data, dict):
+                continue
+            text = _strip_html(data.get("text", ""))
+            if q not in text.lower():
+                continue
+            path = _find_path(root, uid) or []
+            hits.append({
+                "map_key": mk,
+                "uid": uid,
+                "text": text[:80],
+                "path": " > ".join(path[-4:]),
+                "children": len(node.get("children") or []),
+            })
+            if len(hits) >= limit:
+                return {"readonly": True, "query": query, "scanned": scanned,
+                        "hits": hits, "truncated": True,
+                        "hint": "结果已截断：缩小关键词或指定 map_key"}
+    return {"readonly": True, "query": query, "scanned": scanned, "hits": hits, "truncated": False}
+
+
 def _state_root(current):
     """从 _map_state 值中安全取根节点树。
 

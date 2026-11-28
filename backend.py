@@ -778,6 +778,16 @@ def api_maps():
     """可读脑图清单（文件名 + 节点数）；给 agent 的 list_maps 工具用。"""
     return {"maps": chat_service.list_readable_maps()}
 
+@app.get("/api/mindmap/search")
+def api_mindmap_search(q: str = Query(...), key: str = "", limit: int = 20):
+    """按文本搜索节点（只读）；不传 key 则搜所有脑图。"""
+    if key:
+        _check_map_key(key)
+    result = chat_service.search_nodes(q, key, limit)
+    if "error" in result:
+        raise HTTPException(400, result["error"])
+    return result
+
 @app.get("/api/mindmap/diff")
 def api_mindmap_diff(key: str = Query(...), branch: str = ""):
     _check_map_key(key)
