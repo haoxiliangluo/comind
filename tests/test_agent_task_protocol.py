@@ -198,3 +198,24 @@ def test_agent_task_body_ignores_injected_call_ctx():
         "call_ctx": {"stack": [], "depth": 0, "deadline_ts": 9e9},
     })
     assert not hasattr(body, "call_ctx")
+
+
+# ─── 节点文本转义（<15s 被富文本吃掉的真实事故）──────────────────────────────
+def test_plain_text_is_escaped_inside_html_wrapper():
+    n = chat_service._new_node("剩余<15s 拒派")
+    assert n["data"]["text"] == "<p>剩余&lt;15s 拒派</p>"
+
+
+def test_existing_html_is_not_double_escaped():
+    n = chat_service._new_node("<b>粗体</b>")
+    assert n["data"]["text"] == "<p><b>粗体</b></p>"
+
+
+def test_already_escaped_text_is_left_alone():
+    n = chat_service._new_node("剩余&lt;15s")
+    assert n["data"]["text"] == "<p>剩余&lt;15s</p>"
+
+
+def test_ampersand_escaped_for_plain_text():
+    n = chat_service._new_node("A & B")
+    assert n["data"]["text"] == "<p>A &amp; B</p>"

@@ -811,7 +811,9 @@ class ChatSession:
                  "get_mindmap,get_mindmap_diff,get_subtree,get_background,"
                  "get_node_image,update_mindmap,replace_mindmap,web_fetch,"
                  # 横向编排：看图上的助理 + 委派给它们（后端做环检测/限深/超时传播）
-                 "list_agents,ask_agent")
+                 "list_agents,ask_agent,"
+                 # 协作台：建议/实现挂在具体问题节点下，总览算出来不存节点
+                 "open_collab,append_collab,collab_overview")
 
         cmd = list(PI_LAUNCH) + [
             "--mode", "rpc",
@@ -3110,10 +3112,32 @@ def _merge_ai_tree(node: dict, old_by_uid: dict) -> dict:
     }
 
 
+_HTML_TAG_HINT = re.compile(
+    r"<(p|br|span|div|b|i|u|strong|em|a|img|code|pre|ul|ol|li|table|tr|td|th|font|h[1-6])\b",
+    re.I,
+)
+
+
+def _escape_plain_text(text: str) -> str:
+    """纯文本里的 < > & 要转义，否则写进去的 `<15s` 会被富文本当成标签吃掉。
+
+    真实事故：助理要写「剩余<15s 拒派」，落盘后节点只剩「剩余」。
+    判定规则：已经是 HTML（含常见标签）或调用方已转义过的 → 原样保留，
+    否则当纯文本转义。避免把 <p>…</p> 又转义成字面量。
+    """
+    if not text:
+        return text
+    if _HTML_TAG_HINT.search(text):
+        return text
+    if "&lt;" in text or "&gt;" in text or "&amp;" in text:
+        return text
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _new_node(text: str) -> dict:
     return {
         "data": {
-            "text": f"<p>{text}</p>",
+            "text": f"<p>{_escape_plain_text(text)}</p>",
             "uid": str(uuid.uuid4()),
             "richText": True,
             "expand": True,
@@ -3526,7 +3550,7 @@ def _apply_ops_locked(manager: ChatSessionManager, key: str, ops: list, branch_u
                 continue
             old_text = node["data"].get("text", "")
             old_note = node["data"].get("note", "")
-            t = op.get("text", "")
+            t = _escape_plain_text(op.get("text", ""))
             if isinstance(t, str) and t and "<" not in t and node["data"].get("richText"):
                 t = f"<p>{t}</p>"
             node["data"]["text"] = t

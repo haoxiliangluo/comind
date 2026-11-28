@@ -150,6 +150,16 @@ export default function (pi: ExtensionAPI) {
           evidence: params.evidence || "",
           ask: params.ask || "",
         },
+        // 旧版后端只认 message（不认 brief），新版优先 brief——两份都发，兼容两版服务
+        message:
+          `【目标】${params.goal || ""}\n` +
+          `【已试过】${params.tried || "（未提供）"}\n` +
+          `【卡在哪】${params.blocker || "（未提供）"}\n` +
+          `【证据】${params.evidence || "（未提供）"}\n` +
+          `【要你做什么】${params.ask || ""}\n\n` +
+          "交接约定：只给结论、证据和要对方做的事，不要索取或复述发起方的完整上下文。" +
+          "完成后必须在回复末尾附一个 JSON 回执块：" +
+          '{"status":"ok|blocked|partial","summary":"一句结论","changes":[],"evidence":[],"open_questions":[]}',
         // 后端据此续接调用链（stack / depth / deadline），模型填不进来
         caller_map_key: MAP_KEY,
         caller_branch_uid: BRANCH_UID,
@@ -172,6 +182,267 @@ export default function (pi: ExtensionAPI) {
         // 非 JSON（例如 HTTP 错误）原样返回
       }
       return { content: [{ type: "text" as const, text: truncate(text, 12000) }], details: {} };
+    },
+  });
+
+  // ─── 协作台（open_collab / append_collab / collab_overview）──────────────
+  // 设计：根上只放「索引」（算出来，不存节点）；正文挂在**具体问题节点**下的
+  // 「协作台」子节点里，四栏 = 参与者 / 建议 / 实现 / 回执。
+  // 形态用**命名约定**（stripHtml 后精确等于“协作台”），不用 data 标记位：
+  // 后端 slim_tree 不透传自定义 data.*，命名约定能零后端改动直接跑，
+  // 也容错用户在画布上手动建同名节点。
+  const COLLAB_TITLE = "协作台";
+  const COLLAB_SECTIONS = ["参与者", "建议", "实现", "回执"];
+
+  function nowStamp(): string {
+    const d = new Date();
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  /** 把纯文本转义后再进脑图：直接写 `<15s` 会被富文本当标签吃掉。 */
+  function esc(s: string): string {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  /** 从 outline 文本里找某节点下的直接子节点（只解析一层）。 */
+  function directChildren(outline: string, parentUid: string): { text: string; uid: string }[] {
+    const lines = outline.split("\n");
+    let depth = -1;
+    const out: { text: string; uid: string }[] = [];
+    for (const line of lines) {
+      const indent = line.match(/^\s*/)?.[0].length || 0;
+      const uidMatch = line.match(/#([0-9a-f-]{36})\s*$/);
+      const ownUid = line.match(/#([0-9a-f-]{36})/)?.[1] || "";
+      const text = line.replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
+      if (!uidMatch && ownUid === parentUid) { depth = indent; continue; }
+      if (depth === -1) continue;
+      if (indent <= depth) break;
+      if (ownUid) out.push({ text, uid: ownUid });
+    }
+    return out;
+  }
+
+  async function findCollab(nodeUid: string): Promise<{ collabUid: string; sections: Record<string, string> } | null> {
+    const raw = await apiFetch(
+      `/api/mindmap/subtree?key=${K}&uid=${encodeURIComponent(nodeUid)}&branch=${B}`,
+    );
+    let tree = "";
+    try {
+      tree = JSON.parse(raw).tree || "";
+    } catch {
+      return null;
+    }
+    const kids = directChildren(tree, nodeUid);
+    const collab = kids.find((k) => k.text === COLLAB_TITLE);
+    if (!collab) return null;
+    const sections: Record<string, string> = {};
+    for (const c of directChildren(tree, collab.uid)) {
+      if (COLLAB_SECTIONS.includes(c.text)) sections[c.text] = c.uid;
+    }
+    return { collabUid: collab.uid, sections };
+  }
+
+  // Tool: open_collab — 在目标节点下建（或复用）协作台四栏模板
+  pi.registerTool({
+    name: "open_collab",
+    label: "Open Collaboration Desk",
+    description:
+      "在指定节点下建（已存在则复用）一个「协作台」子结构：参与者 / 建议 / 实现 / 回执 四栏。" +
+      "建议与实现必须挂在**具体问题节点**下（不是根上）——否则回头读图要跳回根翻日志。幂等：重复调用不会建第二个。" +
+      "节点 uid 省略时默认开在你绑定的分支根上。目标在分支外会被后端拒绝——那时应该用 ask_agent 委派给那个分支的助理。",
+    parameters: Type.Object({
+      node_uid: Type.Optional(Type.String({ description: "挂在哪个问题节点下；省略=你绑定的分支根" })),
+      participants: Type.Optional(
+        Type.Array(Type.String({ description: "参与者名称，如 Antigravity / Codex / 分支助理" })),
+      ),
+    }),
+    async execute(_toolCallId: string, params: { node_uid?: string; participants?: string[] }) {
+      const target = String(params.node_uid || BRANCH_UID || "").trim();
+      if (!target) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: "无法确定目标节点：本会话没有绑定分支，请显式传 node_uid" }) }], details: {} };
+      }
+      const existing = await findCollab(target);
+      if (existing) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({ created: false, node_uid: target, collab_uid: existing.collabUid, sections: existing.sections }),
+          }],
+          details: {},
+        };
+      }
+      const people = (params.participants && params.participants.length ? params.participants : ["owner", "分支助理"])
+        .map((p) => esc(p));
+      const ops = [{
+        action: "add",
+        parent_uid: target,
+        text: COLLAB_TITLE,
+        ref: "collab",
+        children: COLLAB_SECTIONS.map((name) => ({
+          text: name,
+          children: name === "参与者" ? people.map((p) => ({ text: p })) : [],
+        })),
+      }];
+      const raw = await apiFetch(`/api/mindmap/apply_ops`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: MAP_KEY, ops, branch_uid: BRANCH_UID }),
+      });
+      const after = await findCollab(target);
+      return {
+        content: [{
+          type: "text" as const,
+          text: JSON.stringify({
+            created: true,
+            node_uid: target,
+            collab_uid: after?.collabUid || "",
+            sections: after?.sections || {},
+            apply: truncate(raw, 800),
+          }),
+        }],
+        details: {},
+      };
+    },
+  });
+
+  // Tool: append_collab — 往协作台的某一栏追加一条（自动加时间戳与作者）
+  pi.registerTool({
+    name: "append_collab",
+    label: "Append To Collaboration Desk",
+    description:
+      "往协作台某栏追加一条。section 只能是 参与者 / 建议 / 实现 / 回执。自动加 [MM-DD HH:mm][作者] 前缀——" +
+      "外部 AI 提的建议要标清作者（例如 Antigravity），否则三个月后分不清哪条是谁拍的板。" +
+      "协作台不存在时会自动先建。文本里的 < > & 会自动转义，不会写丢。",
+    parameters: Type.Object({
+      node_uid: Type.String({ description: "协作台挂在哪个问题节点下" }),
+      section: Type.String({ description: "参与者 / 建议 / 实现 / 回执" }),
+      text: Type.String({ description: "要写的结论（一句话最好）" }),
+      author: Type.Optional(Type.String({ description: "作者：Antigravity / Codex / 分支助理 / owner" })),
+      status: Type.Optional(Type.String({ description: "仅回执用：ok / partial / blocked" })),
+    }),
+    async execute(
+      _toolCallId: string,
+      params: { node_uid: string; section: string; text: string; author?: string; status?: string },
+    ) {
+      const section = String(params.section || "").trim();
+      if (!COLLAB_SECTIONS.includes(section)) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: `section 必须是 ${COLLAB_SECTIONS.join(" / ")}` }) }], details: {} };
+      }
+      const nodeUid = String(params.node_uid || "").trim();
+      if (!nodeUid) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: "需要 node_uid" }) }], details: {} };
+      }
+      let collab = await findCollab(nodeUid);
+      if (!collab) {
+        // 先建台（复用 open_collab 的模板逻辑）
+        const ops = [{
+          action: "add",
+          parent_uid: nodeUid,
+          text: COLLAB_TITLE,
+          ref: "collab",
+          children: COLLAB_SECTIONS.map((name) => ({
+            text: name,
+            children: name === "参与者" ? [{ text: esc(params.author || "owner") }] : [],
+          })),
+        }];
+        await apiFetch(`/api/mindmap/apply_ops`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: MAP_KEY, ops, branch_uid: BRANCH_UID }),
+        });
+        collab = await findCollab(nodeUid);
+        if (!collab) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ error: "协作台创建失败（可能目标节点在分支外，或正在被人类编辑）" }) }], details: {} };
+        }
+      }
+      const sectionUid = collab.sections[section];
+      if (!sectionUid) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: `协作台里没有「${section}」栏`, sections: collab.sections }) }], details: {} };
+      }
+      const author = String(params.author || "分支助理").trim();
+      const status = section === "回执" ? `[${String(params.status || "ok").trim()}]` : "";
+      const entry = `[${nowStamp()}][${esc(author)}]${status} ${esc(params.text || "")}`;
+      const raw = await apiFetch(`/api/mindmap/apply_ops`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          key: MAP_KEY,
+          ops: [{ action: "add", parent_uid: sectionUid, text: entry }],
+          branch_uid: BRANCH_UID,
+        }),
+      });
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, node_uid: nodeUid, section, entry, apply: truncate(raw, 600) }) }], details: {} };
+    },
+  });
+
+  // Tool: collab_overview — 根上那个「索引」，算出来而不是存节点
+  pi.registerTool({
+    name: "collab_overview",
+    label: "Collaboration Overview",
+    description:
+      "扫描整张脑图的「协作台」，给出索引：哪个问题节点下开过台、各栏有几条、最新一条回执状态。" +
+      "总览是**算出来的**，不存成节点——否则必然跟真实状态不同步。",
+    parameters: Type.Object({}),
+    async execute() {
+      const raw = await apiFetch(`/api/mindmap/peek?key=${K}`);
+      let tree = "";
+      try {
+        tree = JSON.parse(raw).tree || "";
+      } catch {
+        return { content: [{ type: "text" as const, text: "读取脑图失败" }], details: {} };
+      }
+      const lines = tree.split("\n");
+      const found: any[] = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const indent = line.match(/^\s*/)?.[0].length || 0;
+        const ownUid = line.match(/#([0-9a-f-]{36})/)?.[1] || "";
+        const text = line.replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
+        if (text !== COLLAB_TITLE || !ownUid) continue;
+        // 向上一层找挂载节点
+        let parentText = "";
+        let parentUid = "";
+        for (let j = i - 1; j >= 0; j--) {
+          const pIndent = lines[j].match(/^\s*/)?.[0].length || 0;
+          if (pIndent < indent) {
+            parentText = lines[j].replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
+            parentUid = lines[j].match(/#([0-9a-f-]{36})/)?.[1] || "";
+            break;
+          }
+        }
+        const sections: Record<string, { count: number; last: string }> = {};
+        let sectionIndent = -1;
+        let current = "";
+        for (let j = i + 1; j < lines.length; j++) {
+          const sIndent = lines[j].match(/^\s*/)?.[0].length || 0;
+          if (sIndent <= indent) break;
+          const sText = lines[j].replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
+          if (COLLAB_SECTIONS.includes(sText)) {
+            sectionIndent = sIndent;
+            current = sText;
+            sections[current] = { count: 0, last: "" };
+            continue;
+          }
+          if (current && sIndent > sectionIndent) {
+            sections[current].count += 1;
+            sections[current].last = sText;
+          }
+        }
+        found.push({ parent: parentText, parent_uid: parentUid, collab_uid: ownUid, sections });
+      }
+      return {
+        content: [{
+          type: "text" as const,
+          text: found.length
+            ? JSON.stringify({ total: found.length, desks: found }, null, 2)
+            : "这张图还没有协作台。用 open_collab(node_uid) 在具体问题节点下开一个。",
+        }],
+        details: {},
+      };
     },
   });
 

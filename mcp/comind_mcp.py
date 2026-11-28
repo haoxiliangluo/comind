@@ -128,6 +128,34 @@ def tool_list_agents(args: dict) -> str:
     return _http("GET", "/api/chat/%s/agents" % urllib.parse.quote(mk))
 
 
+BRIEF_LABELS = (
+    ("goal", "目标"),
+    ("tried", "已试过"),
+    ("blocker", "卡在哪"),
+    ("evidence", "证据"),
+    ("ask", "要你做什么"),
+)
+BRIEF_RULES = (
+    "\n交接约定：只给结论、证据和要对方做的事，不要索取或复述发起方的完整上下文。"
+    "完成后必须在回复**末尾**附一个 JSON 回执块："
+    '{"status":"ok|blocked|partial","summary":"一句结论","changes":[],'
+    '"evidence":[],"open_questions":[]}'
+)
+
+
+def _format_brief(brief: dict) -> str:
+    """把交接包渲染成五段提示。
+
+    同时作为 message 下发：旧版后端（未重启）不认 brief 字段但认 message，
+    这样 MCP 能兼容新旧两版服务，不用等重启。
+    """
+    lines = []
+    for key, label in BRIEF_LABELS:
+        val = str((brief or {}).get(key) or "").strip()
+        lines.append("【%s】%s" % (label, val or "（未提供）"))
+    return "\n".join(lines) + BRIEF_RULES
+
+
 def tool_ask_agent(args: dict) -> str:
     """把任务交给某个节点助理执行（它可以改图），同步等它跑完并返回结构化回执。"""
     mk = _need(args, "map_key")
@@ -155,6 +183,8 @@ def tool_ask_agent(args: dict) -> str:
             "ask": ask,
         },
     }
+    # 旧版后端只认 message（不认 brief）；新版优先 brief。两份都发，兼容两版服务。
+    body["message"] = _format_brief(body["brief"])
     raw = _http("POST", "/api/agent/task", body, timeout=wait + 60.0)
     try:
         obj = json.loads(raw)
