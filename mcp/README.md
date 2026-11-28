@@ -1,13 +1,17 @@
 # CoMind MCP Server
 
-把 CoMind 脑图能力暴露成 **[MCP](https://modelcontextprotocol.io)** 工具，让本机任意 MCP 客户端（Codex CLI / GitHub Copilot / Claude Desktop / Cursor…）直接读写脑图。
+把 CoMind 脑图能力暴露成 **[MCP](https://modelcontextprotocol.io)** 工具。
+**不绑定任何客户端**——凡是能装 MCP 的地方都能接：Codex CLI、Antigravity（CLI/App/Remote）、
+GitHub Copilot、Claude Desktop、Cursor、Zed、Dify、n8n……同一份 server，换客户端只换配置方式。
 
-这样你不再需要「在 Codex 里写好答案，再复制粘贴进脑图」——Codex 自己就能查节点、读子树，
+这样你不再需要「在外部 AI 里写好答案，再复制粘贴进脑图」——它自己就能查节点、读子树，
 并把要改的活儿**交给脑图里的 AI 助理**去改。
 
 ## 特点
 
 - **零依赖**：只用 Python 标准库，不需要 `pip install mcp`
+- **双传输**：`stdio`（本地 CLI 客户端，默认）+ `Streamable HTTP`（web/远程/容器里的客户端），
+  协议层同一份逻辑，行为一致
 - **薄转发**：所有操作打到本机 comind 服务（默认 `127.0.0.1:8790`），脑图逻辑只有一份
 - **只读 + 委派**：本 server **不暴露任何写工具**。外部 AI 看得见、改不了；改图统一走
   `ask_agent` 交给脑图里的助理执行，写入留在助理的会话里可追溯
@@ -45,9 +49,43 @@ Codex: search_nodes("Q2 分支") → get_subtree(uid)
 - 同步等待：助理跑完一轮才返回（默认超时 300 秒，可传 `timeout`）
 - 同一助理同时只接一个外部任务；若它正在网页端回复，会返回 `busy` 让你重试
 
-## 客户端配置
+## 两种传输怎么选
+
+| 客户端形态 | 用哪种 | 例子 |
+|---|---|---|
+| 本机 CLI / 桌面应用（能起子进程） | **stdio** | Codex CLI、Antigravity CLI、Claude Desktop、Cursor |
+| web 端 / 远程 agent / 容器 / 只能填 URL 的 | **HTTP** | Antigravity 的 remote agent、Dify、n8n、自建 web 面板 |
+
+不确定就用 stdio——它是默认值，也是本地客户端兼容性最好的那个。
+
+HTTP 模式启动：
+
+```bash
+python3 /home/movexbot/CoMind/mcp/comind_mcp.py --transport http --port 8799 --token 你的密钥
+# 端点：http://127.0.0.1:8799/mcp
+```
+
+- 实现了 Streamable HTTP：`POST /mcp` 收发 JSON-RPC，`Accept: text/event-stream` 时走 SSE，
+  通知回 `202`，`GET` 回 `405`（本 server 不主动推送），`DELETE` 终止会话
+- 设了 `--token` 就必须带 `Authorization: Bearer <token>`；只在 `127.0.0.1` 监听时可以不设
+- 支持批量请求、CORS 预检，浏览器端也能直连
+
+客户端侧（Antigravity 为例，其他客户端同理只是字段名不同）：
+
+```bash
+agy mcp add --type http comind http://127.0.0.1:8799/mcp
+```
+
+## 客户端配置（stdio）
 
 把 `command` 指向本文件即可（stdio 传输）。路径按你的实际位置替换。
+
+### Antigravity CLI
+
+```bash
+agy mcp add comind python3 /home/movexbot/CoMind/mcp/comind_mcp.py
+agy mcp list
+```
 
 ### Codex CLI
 
@@ -114,6 +152,9 @@ pi mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
 | `SMM_API_BASE` | `http://127.0.0.1:8790` | comind 服务地址（优先于 `SMM_PORT`） |
 | `SMM_PORT` | `8790` | 只给端口时的写法 |
 | `COMIND_MCP_TIMEOUT` | `120` | 单次请求超时（秒），大图可能较慢 |
+| `COMIND_MCP_TOKEN` | 空 | HTTP 传输的 Bearer token（等价于 `--token`） |
+
+其他命令行参数：`--transport stdio|http`、`--host`、`--port`（默认 8799）、`--version`、`--help`。
 
 ## 手工验证
 

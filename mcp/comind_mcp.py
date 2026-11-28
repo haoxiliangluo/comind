@@ -1,20 +1,34 @@
 #!/usr/bin/env python3
-"""CoMind MCP server —— 把脑图能力暴露给任意 MCP 客户端（Codex CLI / Copilot / Claude Desktop 等）。
+"""CoMind MCP server —— 把脑图能力暴露给**任意** MCP 客户端。
 
 设计要点：
-- **零依赖**：只用 Python 标准库，stdio + 换行分隔的 JSON-RPC，不需要 pip install。
-- **薄转发**：所有操作转发给本机 comind 服务（默认 127.0.0.1:8790），脑图读写逻辑只有一份。
+- **零依赖**：只用 Python 标准库，不需要 pip install。
+- **双传输**：stdio（默认，本地 CLI 客户端）与 Streamable HTTP（`--transport http`，
+  给 web/远程/容器里的客户端）。同一份逻辑，换传输不换行为。
+- **薄转发**：所有操作转发给本机 comind 服务（默认 127.0.0.1:8790），脑图逻辑只有一份。
 - **只读 + 委派**：本 server 不暴露任何写工具。改图统一通过 `ask_agent` 交给脑图里的
   AI 助理执行——外部 AI 看得见、改不了，写入留在助理的会话里可追溯。
 
 环境变量：
 - SMM_API_BASE / SMM_PORT   连哪个 comind 服务（默认 http://127.0.0.1:8790）
 - COMIND_MCP_TIMEOUT        单次请求超时秒数（默认 120）
+- COMIND_MCP_TOKEN          HTTP 传输的 Bearer token（等价于 --token）
 
-用法（客户端配置里 command 直接指向本文件）：
-    python3 /home/movexbot/CoMind/mcp/comind_mcp.py
+用法：
+    python3 comind_mcp.py                                  # stdio（客户端配置里指向本文件）
+    python3 comind_mcp.py --transport http --port 8799      # HTTP 传输
+    python3 comind_mcp.py --help
+
+客户端接入示例（stdio）：
+    agy mcp add comind python3 /path/to/comind_mcp.py
+    codex mcp add comind -- python3 /path/to/comind_mcp.py
+    # 任意客户端：command=python3, args=["/path/to/comind_mcp.py"]
+
+客户端接入示例（HTTP）：
+    agy mcp add --type http comind http://127.0.0.1:8799/mcp
 """
 
+import argparse
 import json
 import os
 import sys
@@ -28,10 +42,13 @@ API_BASE = (
 ).rstrip("/")
 TIMEOUT = float(os.environ.get("COMIND_MCP_TIMEOUT", "120"))
 SERVER_NAME = "comind"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
+
+# 支持的协议版本（新→旧）；initialize 时优先回显客户端请求的版本
+PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
-# ─── HTTP 转发 ────────────────────────────────────────────────────────────────
+# ─── HTTP 转发（到 comind 服务）────────────────────────────────────────────────
 def _http(method: str, path: str, body: dict | None = None, timeout: float | None = None) -> str:
     data = None
     headers = {"Accept": "application/json"}
@@ -247,6 +264,13 @@ HANDLERS = {
     "ask_agent": tool_ask_agent,
 }
 
+INSTRUCTIONS = (
+    "CoMind 脑图服务器（**只读 + 委派**）。你无法直接改图：写入统一交给脑图里的 AI 助理。\n"
+    "流程：list_maps 拿 map_key → search_nodes / get_mindmap 定位节点 → "
+    "需要改图或需要判断时，用 list_agents 找到合适的助理，ask_agent 把任务交给它执行，"
+    "它会用自己的脑图工具改图并回复你结果。"
+)
+
 
 # ─── JSON-RPC ────────────────────────────────────────────────────────────────
 def _result(req_id, result):
@@ -262,22 +286,23 @@ def handle(req: dict) -> dict | None:
     req_id = req.get("id")
     params = req.get("params") or {}
 
+    # 通知（无 id）一律不回包
+    if req_id is None and method.startswith("notifications/"):
+        return None
+
     if method == "initialize":
         # 回显客户端的协议版本，最大化兼容（不同客户端支持的版本不一）
-        ver = params.get("protocolVersion") or "2024-11-05"
+        ver = params.get("protocolVersion") or PROTOCOL_VERSIONS[0]
         return _result(req_id, {
             "protocolVersion": ver,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {"listChanged": False, "subscribe": False},
+                "prompts": {"listChanged": False},
+            },
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": (
-                "CoMind 脑图服务器（**只读 + 委派**）。你无法直接改图：写入统一交给脑图里的 AI 助理。\n"
-                "流程：list_maps 拿 map_key → search_nodes / get_mindmap 定位节点 → "
-                "需要改图或需要判断时，用 list_agents 找到合适的助理，ask_agent 把任务交给它执行，"
-                "它会用自己的脑图工具改图并回复你结果。"
-            ),
+            "instructions": INSTRUCTIONS,
         })
-    if method in ("notifications/initialized", "notifications/cancelled"):
-        return None  # 通知，无响应
     if method == "ping":
         return _result(req_id, {})
     if method == "tools/list":
@@ -297,15 +322,35 @@ def handle(req: dict) -> dict | None:
         except Exception:
             pass
         return _result(req_id, {"content": [{"type": "text", "text": text}], "isError": is_error})
-    if method in ("resources/list", "prompts/list"):
-        empty = "resources" if method == "resources/list" else "prompts"
-        return _result(req_id, {empty: []})
+    # 空能力集：客户端探测这些方法时给合法空结果，而不是报错
+    if method == "resources/list":
+        return _result(req_id, {"resources": []})
+    if method == "resources/templates/list":
+        return _result(req_id, {"resourceTemplates": []})
+    if method == "prompts/list":
+        return _result(req_id, {"prompts": []})
+    if method == "completion/complete":
+        return _result(req_id, {"completion": {"values": [], "hasMore": False}})
+    if method == "logging/setLevel":
+        return _result(req_id, {})
+    if method.startswith("notifications/"):
+        return None
     if req_id is None:
         return None
     return _error(req_id, -32601, "不支持的方法：%s" % method)
 
 
-def main() -> None:
+def _dispatch(payload):
+    """处理单条或批量 JSON-RPC；返回 (响应体, 是否通知)。"""
+    if isinstance(payload, list):
+        out = [r for r in (handle(p) for p in payload if isinstance(p, dict)) if r is not None]
+        return (out if out else None), (not out)
+    resp = handle(payload)
+    return resp, resp is None
+
+
+# ─── 传输 1：stdio ───────────────────────────────────────────────────────────
+def run_stdio() -> int:
     out = sys.stdout
     for raw in sys.stdin:
         line = raw.strip()
@@ -318,13 +363,148 @@ def main() -> None:
             out.flush()
             continue
         try:
-            resp = handle(req)
+            resp, _ = _dispatch(req)
         except Exception as exc:  # 绝不让异常打断 stdio 循环
-            resp = _error(req.get("id"), -32603, "服务器内部错误：%s" % exc)
+            rid = req.get("id") if isinstance(req, dict) else None
+            resp = _error(rid, -32603, "服务器内部错误：%s" % exc)
         if resp is not None:
             out.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out.flush()
+    return 0
+
+
+# ─── 传输 2：Streamable HTTP ─────────────────────────────────────────────────
+def run_http(host: str, port: int, token: str | None) -> int:
+    import uuid
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "%s-mcp/%s" % (SERVER_NAME, SERVER_VERSION)
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write("[comind-mcp] " + (fmt % args) + "\n")
+
+        # —— 基础设施 ——
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers",
+                             "content-type, authorization, mcp-session-id, mcp-protocol-version, accept")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
+            self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+
+        def _body(self, code: int, payload, extra: dict | None = None, ctype="application/json"):
+            if payload is None:
+                body = b""
+            elif isinstance(payload, str):
+                body = payload.encode("utf-8")
+            else:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _path_ok(self) -> bool:
+            return urllib.parse.urlparse(self.path).path in ("/mcp", "/mcp/")
+
+        def _authorized(self) -> bool:
+            if not token:
+                return True
+            got = self.headers.get("Authorization") or ""
+            return got.strip() == "Bearer " + token
+
+        # —— 方法 ——
+        def do_OPTIONS(self):
+            self._body(204, None)
+
+        def do_GET(self):
+            if not self._path_ok():
+                return self._body(404, {"error": "not found"})
+            # 本 server 不主动推送消息：告知客户端只支持 POST
+            self._body(405, {"error": "method not allowed", "hint": "POST JSON-RPC to this endpoint"},
+                       extra={"Allow": "POST, DELETE, OPTIONS"})
+
+        def do_DELETE(self):
+            if not self._path_ok():
+                return self._body(404, {"error": "not found"})
+            self._body(200, {})   # 会话终止：无状态，直接成功
+
+        def do_POST(self):
+            if not self._path_ok():
+                return self._body(404, {"error": "not found"})
+            if not self._authorized():
+                return self._body(401, _error(None, -32001, "需要 Authorization: Bearer <token>"))
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length) if length else b""
+            try:
+                payload = json.loads(raw.decode("utf-8") or "null")
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                return self._body(400, _error(None, -32700, "JSON 解析失败：%s" % exc))
+            if payload is None:
+                return self._body(400, _error(None, -32600, "空的 JSON-RPC 请求"))
+
+            try:
+                resp, is_notification = _dispatch(payload)
+            except Exception as exc:
+                rid = payload.get("id") if isinstance(payload, dict) else None
+                resp, is_notification = _error(rid, -32603, "服务器内部错误：%s" % exc), False
+
+            if is_notification or resp is None:
+                return self._body(202, None)
+
+            extra = {}
+            # initialize 时下发会话 id（无状态实现，客户端回传与否都接受）
+            if isinstance(payload, dict) and payload.get("method") == "initialize":
+                extra["Mcp-Session-Id"] = uuid.uuid4().hex
+            # 客户端声明接受 SSE 就按 SSE 回，否则普通 JSON
+            accept = self.headers.get("Accept") or ""
+            if "text/event-stream" in accept:
+                data = json.dumps(resp, ensure_ascii=False)
+                return self._body(200, "event: message\ndata: %s\n\n" % data, extra=extra,
+                                  ctype="text/event-stream")
+            self._body(200, resp, extra=extra)
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    sys.stderr.write("[comind-mcp] HTTP 传输已启动：http://%s:%d/mcp  (转发到 %s)\n" % (host, port, API_BASE))
+    if token:
+        sys.stderr.write("[comind-mcp] 已启用 Bearer token 认证\n")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        sys.stderr.write("\n[comind-mcp] 收到 Ctrl-C，退出\n")
+    finally:
+        srv.server_close()
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="comind_mcp.py",
+        description="CoMind MCP server —— 把脑图能力暴露给任意 MCP 客户端（stdio / Streamable HTTP）",
+    )
+    ap.add_argument("--transport", choices=("stdio", "http"), default="stdio",
+                    help="传输方式：stdio（默认，本地 CLI 客户端）或 http（web/远程客户端）")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址（默认 127.0.0.1）")
+    ap.add_argument("--port", type=int, default=8799, help="HTTP 监听端口（默认 8799）")
+    ap.add_argument("--token", default=os.environ.get("COMIND_MCP_TOKEN") or "",
+                    help="HTTP 传输的 Bearer token；不设则不校验（仅建议监听 127.0.0.1 时使用）")
+    ap.add_argument("--version", action="version", version="%(prog)s " + SERVER_VERSION)
+    args = ap.parse_args()
+
+    if args.transport == "http":
+        return run_http(args.host, args.port, args.token.strip() or None)
+    return run_stdio()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
