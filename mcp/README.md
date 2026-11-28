@@ -135,3 +135,76 @@ comind 服务必须在跑（MCP server 只是转发）：
 systemctl --user status comind    # 或 systemctl status comind
 curl -s http://127.0.0.1:8790/api/health
 ```
+
+---
+
+# 双向协作：两个 MCP server 合起来用
+
+```
+                 ┌──────────────────────────────────────────┐
+                 │  你在 CoMind 里聊天的节点 AI 助理         │
+                 │  （branch_uid 隔离、有会话历史）          │
+                 └───────┬──────────────────────▲───────────┘
+                         │ ask_codex            │ ask_agent
+                         │ （结构化 brief）      │ （委派任务 + 回执）
+                         ▼                      │
+                 ┌──────────────────────────────┴───────────┐
+                 │  本机 Codex CLI（gpt-6.x，更强推理）      │
+                 └──────────────────────────────────────────┘
+```
+
+## 两个 server
+
+| 文件 | 给谁用 | 回答什么问题 |
+|---|---|---|
+| `comind_mcp.py` | Codex / Copilot / Claude Desktop | 「Codex 怎么读脑图、怎么把活派给助理」 |
+| `codex_bridge.py` | CoMind 的 pi 会话（`pi mcp add codex …`） | 「助理卡住了怎么找 Codex 帮忙」 |
+
+## 核心：交接包（brief）而不是上下文
+
+外部 AI 需要知道「你要我干什么」，**不需要**知道「你前面聊了 200 轮」。
+
+```
+【目标】要解决什么（一句）
+【已试过】做过哪些尝试、各自结果（含失败命令/日志关键行）
+【卡在哪】具体现象：报错原文、不一致的输出、复现步骤
+【证据】文件:行、日志片段、节点 uid、相关命令
+【假设】你怀疑的原因（可以是多个）
+【要它做什么】判断 / 写代码 / 给方案 / 直接给结论
+【别重复】已经排除的路径
+```
+
+`codex_bridge.py` 硬限制 brief ≤ 8000 字符，超了截断并提示——故意的，逼你说清楚。
+
+## 两条链路
+
+**A. 助理卡住 → 找 Codex**
+
+```
+CoMind 助理:  codex_status()                    # 先确认可用
+              ask_codex(brief="【目标】…【卡在哪】…")
+              ← {ok, reply, elapsed, ...}
+              把结论消化成脑图节点
+```
+
+**B. Codex 派活 → 助理执行**
+
+```
+Codex:  search_nodes / get_subtree              # 读
+        list_agents(map_key)                    # 看能派给谁
+        ask_agent(branch_uid, "整理成测试清单写进子节点")
+        ← {reply, tools_used, elapsed}
+```
+
+写入永远只发生在 B 链路（助理那一侧），A 链路只读 + 求建议。
+
+## Codex 侧接入（`ask_codex` 需要它）
+
+```bash
+PI_CODING_AGENT_DIR=~/.comind/pi-agent pi mcp add codex \
+  -- python3 /home/movexbot/CoMind/mcp/codex_bridge.py
+PI_CODING_AGENT_DIR=~/.comind/pi-agent pi mcp list   # 应显示 codex: connected, 2 tools
+```
+
+> 注意 Codex 订阅额度：用尽时 `ask_codex` 会返回明确错误（含 `raw_output`），
+> 不会让助理在雾里猜。也可以 `codex login` 换 API key 模式。
