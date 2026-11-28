@@ -115,7 +115,9 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       goal: Type.String({ description: "要达成什么（一句话）" }),
       ask: Type.String({ description: "要对方具体做什么：判断 / 改图 / 调研" }),
-      branch_uid: Type.String({ description: "目标助理的 branch_uid（来自 list_agents；空串 = 该图 root 助理）" }),
+      branch_uid: Type.Optional(Type.String({
+        description: "目标助理的 branch_uid（来自 list_agents；省略或空串 = 该图 root 助理）",
+      })),
       tried: Type.Optional(Type.String({ description: "你已经试过什么、各自结果如何" })),
       blocker: Type.Optional(Type.String({ description: "具体卡在哪：报错原文 / 不一致的现象 / 复现步骤" })),
       evidence: Type.Optional(Type.String({ description: "证据：文件:行、节点 uid、命令、日志片段" })),
@@ -127,7 +129,7 @@ export default function (pi: ExtensionAPI) {
       params: {
         goal: string;
         ask: string;
-        branch_uid: string;
+        branch_uid?: string;
         tried?: string;
         blocker?: string;
         evidence?: string;
@@ -158,7 +160,18 @@ export default function (pi: ExtensionAPI) {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout((wait + 60) * 1000),
       });
-      return { content: [{ type: "text" as const, text: truncate(raw, 12000) }], details: {} };
+      // 回执不合规时提醒上游：别把后端兜底的 summary 当成对方真的确认过
+      let text = raw;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.ok && parsed.receipt_valid === false) {
+          parsed._hint = "目标助理没按约定输出 JSON 回执，receipt 是后端兜底的（status 一律 partial）——请核对 reply 再决定下一步";
+          text = JSON.stringify(parsed);
+        }
+      } catch {
+        // 非 JSON（例如 HTTP 错误）原样返回
+      }
+      return { content: [{ type: "text" as const, text: truncate(text, 12000) }], details: {} };
     },
   });
 

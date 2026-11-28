@@ -536,8 +536,8 @@ class AgentTaskBody(BaseModel):
     # 发起方身份：助理之间委派时由 pi 扩展带上，后端据此续接调用链（外部客户端不用传）
     caller_map_key: str = ""
     caller_branch_uid: str = ""
-    # 外部客户端显式指定的调用链（一般不传；stack/depth 一律由后端校验，不信任入参）
-    call_ctx: dict | None = None
+    # 注意：故意**不提供** call_ctx 入参。调用链上下文只由后端自己维护（_call_ctxs），
+    # 否则任何调用方传个 {"stack":[],"depth":0} 就能绕过环检测/限深/超时传播。
 
 @app.post("/api/agent/task")
 def api_agent_task(body: AgentTaskBody):
@@ -563,12 +563,21 @@ def api_agent_task(body: AgentTaskBody):
         raise HTTPException(400, "message 或 brief 必填 / message or brief is required")
     if len(message) > 30000:
         raise HTTPException(400, "消息过长（限 30000 字符） / Message too long")
-    # 调用链自动续接：助理内部委派时，从它自己的 active ctx 续；外部客户端则新开一条
-    call_ctx = body.call_ctx
-    if not call_ctx and body.caller_map_key:
-        call_ctx = chat_manager.call_ctx_for(body.caller_map_key, body.caller_branch_uid)
+    # 调用链自动续接：助理内部委派时，从它自己的 active ctx 续；外部客户端则新开一条。
+    # caller_skey 用于无上游 ctx 时的 stack 种子（网页端 A 调 B，B 反调 A 时能拦下来）
+    caller_skey = (
+        chat_service.session_key(body.caller_map_key, body.caller_branch_uid)
+        if body.caller_map_key
+        else ""
+    )
+    call_ctx = chat_manager.call_ctx_for(body.caller_map_key, body.caller_branch_uid) if caller_skey else None
     return chat_manager.run_task(
-        body.map_key, body.branch_uid, message, timeout=body.timeout, call_ctx=call_ctx
+        body.map_key,
+        body.branch_uid,
+        message,
+        timeout=body.timeout,
+        call_ctx=call_ctx,
+        caller_skey=caller_skey,
     )
 
 @app.get("/api/chat/{map_key}/events")

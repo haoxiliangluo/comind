@@ -510,8 +510,15 @@ BRIEF_MAX_CHARS = 6000
 RECEIPT_FIELDS = ("status", "summary", "changes", "evidence", "open_questions")
 RECEIPT_STATUSES = ("ok", "blocked", "partial")
 MAX_CALL_DEPTH = 3      # 嵌套委派层数（A→B→C→D 之后拒绝）
-MAX_CALL_HOPS = 6       # 单链累计委派次数
+MAX_CALL_HOPS = 6       # 单链累计委派次数（按 trace 计数，抓同层扇出/往返刷屏）
 MIN_CHILD_TIMEOUT = 15.0  # 剩余预算低于此值直接拒派，防父超时后子任务继续改图
+MAX_REPLY_CHARS = 4000   # 回灌给上游的正文上限（否则会把 receipt 挤出传输预算）
+MAX_RECEIPT_CHARS = 4000  # 回执正文上限（超出说明它在倒数据，不当回执）
+COLD_START_GRACE = 20.0  # 未见过 agent_start 前，最多等这么久才允许判定完成（冷启动 >5s 很常见）
+# trace_id → 该链上已发生的委派次数。按 trace 共享计数，
+# 否则 A→B、A→C、A→B… 这种同层扇出每次 parent 都是 A（hops 恒为 0），永远拦不住。
+_TRACE_HOPS: dict[str, int] = {}
+_TRACE_LOCK = threading.Lock()
 
 
 def format_brief(brief: dict) -> str:
@@ -535,49 +542,64 @@ def brief_chars(brief: dict) -> int:
 
 
 def extract_receipt(reply: str) -> tuple[dict | None, str]:
-    """从回复末尾抓 JSON 回执：返回 (receipt, 去掉回执后的正文)。
+    """从回复**末尾**抓 JSON 回执：返回 (receipt, 去掉回执后的正文)。
 
-    容忍两种写法：```json 围栏块、正文末尾的裸 JSON。抓不到就给 None，
+    容忍两种写法：```json/```jsonc 围栏块、正文末尾的裸 JSON。
+    防误吃：必须同时含 status 与 summary；且回执之后不能再有大量正文
+    （否则那是正文里的示例代码块，不是回执）。抓不到返回 None，
     由调用方标 receipt_valid=False——不假装成功。
     """
     if not reply:
         return None, ""
     text = reply.strip()
-    candidates: list[tuple[int, str]] = []  # (截断位置, JSON 文本)
+    tail_allow = 200  # 回执之后允许的尾随字数（超过则判定为正文代码块）
+    candidates: list[tuple[int, int, str]] = []  # (起始位置, 结束位置, JSON 文本)
 
     close = text.rfind("```")
     if close > 0:
         open_ = text.rfind("```", 0, close)
-        if open_ != -1:
-            body = text[open_ + 3:close].strip()
-            if body[:4].lower() == "json":
-                body = body[4:].strip()
-            candidates.append((open_, body))
+        if open_ != -1 and len(text) - (close + 3) <= tail_allow:
+            inner = text[open_ + 3:close]
+            first_line, _, rest = inner.partition("\n")
+            tag = first_line.strip().lower()
+            if tag.startswith("json"):          # json / jsonc / json5
+                body = rest
+            elif tag == "":                     # ``` 无语言标记
+                body = inner
+            else:
+                body = None
+            if body is not None:
+                candidates.append((open_, close + 3, body.strip()))
 
     brace = text.rfind("{")
-    if brace != -1:
-        candidates.append((brace, text[brace:]))
+    if brace != -1 and len(text) - brace <= MAX_RECEIPT_CHARS + tail_allow:
+        candidates.append((brace, len(text), text[brace:]))
 
-    for cut, body in candidates:
+    for start, end, body in candidates:
         try:
             obj = json.loads(body)
         except Exception:
             continue
         if not isinstance(obj, dict):
             continue
-        if "summary" not in obj and "status" not in obj:
+        # 必须同时有 status 与 summary——单有 status 的接口返回不该被当成回执
+        if "summary" not in obj or "status" not in obj:
             continue
         receipt = {k: obj.get(k) for k in RECEIPT_FIELDS if k in obj}
-        status = str(receipt.get("status") or "ok").strip().lower()
-        receipt["status"] = status if status in RECEIPT_STATUSES else "ok"
-        return receipt, text[:cut].rstrip()
+        status = str(receipt.get("status") or "").strip().lower()
+        # 未知状态不猜成 ok，降级为 partial
+        receipt["status"] = status if status in RECEIPT_STATUSES else "partial"
+        return receipt, (text[:start] + text[end:]).strip()
     return None, text
 
 
 def new_call_ctx(timeout: float) -> dict:
     """根调用链上下文（外部 MCP 发起时没有上游，自己开一条）。"""
+    tid = uuid.uuid4().hex[:12]
+    with _TRACE_LOCK:
+        _TRACE_HOPS[tid] = 0
     return {
-        "trace_id": uuid.uuid4().hex[:12],
+        "trace_id": tid,
         "stack": [],
         "depth": 0,
         "hops": 0,
@@ -585,10 +607,19 @@ def new_call_ctx(timeout: float) -> dict:
     }
 
 
-def child_call_ctx(parent: dict | None, target_skey: str, timeout: float) -> dict:
-    """派生下一跳的调用上下文：继承 trace_id / stack，收紧 deadline。
+def forget_trace(trace_id: str | None) -> None:
+    """根调用链结束时清掉计数，避免 _TRACE_HOPS 常驻累积。"""
+    if not trace_id:
+        return
+    with _TRACE_LOCK:
+        _TRACE_HOPS.pop(trace_id, None)
 
-    由后端自动续接，不交模型手填——模型填的 ctx 一律不信任。
+
+def child_call_ctx(parent: dict | None, target_skey: str, timeout: float) -> dict:
+    """派生下一跳的调用上下文：继承 trace_id / stack，累加 hops，收紧 deadline。
+
+    hops 按 trace_id 全局累加：同层扇出（A→B、A→C…）与往返刷屏（A→B→A→B）
+    都算进同一条链，否则每次 parent 都是 A、hops 恒为 0，永远触发不了上限。
     """
     if not parent:
         return new_call_ctx(timeout)
@@ -597,11 +628,15 @@ def child_call_ctx(parent: dict | None, target_skey: str, timeout: float) -> dic
         float(parent.get("deadline_ts") or 0) or float("inf"),
         time.time() + float(timeout or 300),
     )
+    tid = parent.get("trace_id") or uuid.uuid4().hex[:12]
+    with _TRACE_LOCK:
+        hops = _TRACE_HOPS.get(tid, int(parent.get("hops") or 0)) + 1
+        _TRACE_HOPS[tid] = hops
     return {
-        "trace_id": parent.get("trace_id") or uuid.uuid4().hex[:12],
+        "trace_id": tid,
         "stack": stack + [target_skey],
         "depth": int(parent.get("depth") or 0) + 1,
-        "hops": int(parent.get("hops") or 0) + 1,
+        "hops": hops,
         "deadline_ts": deadline,
     }
 
@@ -746,8 +781,10 @@ class ChatSession:
                 "- **文件工具照常可用**：read / bash / write / edit 等文件工具与分支隔离无关——需要读代码、查资料、跑命令时正常使用（例如用户让你结合某项目代码分析时，直接去读那些代码文件）。脑图数据与本机文件是两回事。\n"
                 "- **遇到分支外的脑图请求时（正确姿势）**：\n"
                 "  1. 其他分支的脑图内容你调用脑图工具看不到，不要猜测或编造其他分支的节点；\n"
-                "  2. 如果用户引用/提到的节点 uid 不在你分支内，get_subtree 会报错——直接说明该节点属于其他分支，你无权访问；\n"
-                "  3. 可以在你分支内给出分析和建议，但明确告知用户：其他分支的改动需要找对应的分支 agent 或 root agent。\n"
+                "  2. 如果用户引用/提到的节点 uid 不在你分支内，get_subtree 会报错——那是别的分支的地盘；\n"
+                "  3. **别急着把活推回给用户**：这类跨分支/跨图的活正是 ask_agent 的用途——先 list_agents 找到目标助理（跨图可传 map_key），再拿结构化交接包（goal/tried/blocker/evidence/ask）把活派过去，拿到回执（status/summary/changes/open_questions）后继续下一步。同一回合可多次调用，实现 A→B→A 多轮；\n"
+                "  4. 交接包只给结论和卡点，**不要把你自己这轮对话的上下文整段倒过去**；对方也不需要读它。\n"
+                "  5. 只有目标助理回报 blocked、或委派被 cycle_detected / depth_exceeded / deadline_exceeded 拒绝时，才向用户说明并建议找 root agent。\n"
             )
         else:
             system_prompt += (
@@ -1658,7 +1695,8 @@ class ChatSessionManager:
 
     def run_task(self, map_key: str, branch_uid: str, message: str,
                  timeout: float = 300, lang: str | None = None,
-                 call_ctx: dict | None = None) -> dict:
+                 call_ctx: dict | None = None,
+                 caller_skey: str = "") -> dict:
         """同步委派给某个分支的 AI 助理，返回本轮回复 + 结构化回执。
 
         调用链防护（环/层数/超时）在这里做，不依赖模型自觉：
@@ -1691,7 +1729,11 @@ class ChatSessionManager:
             ctx = child_call_ctx(parent_ctx, skey, timeout)
         else:
             ctx = new_call_ctx(timeout)
-            ctx["stack"] = [skey]
+            # 发起方是网页端会话时（不在 run_task 里，_call_ctxs 没有它），
+            # 必须把它自己放进初始 stack——否则 B 反调 A 时环检测放行，
+            # 接着撞 A 的 _in_turn → busy → 重试 → 两个进程互等超时。
+            seed = [caller_skey] if caller_skey and caller_skey != skey else []
+            ctx["stack"] = seed + [skey]
 
         lock = self._task_locks.setdefault(skey, threading.Lock())
         if not lock.acquire(blocking=False):
@@ -1710,19 +1752,26 @@ class ChatSessionManager:
             parts: list[str] = []
             tools: list[str] = []
             done = False
+            timed_out = False
+            seen_start = False
             try:
                 self.prompt(map_key, message, None, lang=lang, branch_uid=branch_uid)
                 deadline = min(started + max(10.0, float(timeout or 300)), ctx["deadline_ts"])
                 while True:
                     remain = deadline - time.time()
                     if remain <= 0:
+                        timed_out = True
                         break
                     try:
                         line = q.get(timeout=min(remain, 5.0))
                     except Empty:
-                        # 队列空不代表结束；靠 _in_turn 兜底（已开跑又已结束 = 完成）
+                        # 队列空不代表结束；靠 _in_turn 兜底（已开跑又已结束 = 完成）。
+                        # 但**必须见过 agent_start**再兜底：冷启动 >5s 时还没开跑，
+                        # 此时 not _in_turn 为真，会把一个还没开始的任务误判成完成。
                         if not getattr(sess, "_in_turn", False) and (time.time() - started) > 2:
                             done = True
+                        if done and not seen_start and (time.time() - started) < COLD_START_GRACE:
+                            done = False  # 还在冷启动，继续等
                         if done:
                             break
                         continue
@@ -1739,11 +1788,20 @@ class ChatSessionManager:
                             parts.append(d.get("delta") or "")
                     elif et == "tool_execution_start":
                         tools.append(ev.get("toolName") or "")
+                    elif et in ("agent_start", "turn_start"):
+                        seen_start = True
                     elif et in ("agent_end", "agent_settled"):
                         done = True
                         break
             finally:
                 sess.unsubscribe(q)
+            # 超时必须主动中止：否则被委派的 pi 进程会继续跑完、继续改图，
+            # 而父已经拿到 done=False 去汇总了——两边状态就对不上。
+            if timed_out and not done:
+                try:
+                    self.abort(map_key, branch_uid)
+                except Exception:
+                    pass
             label = "root"
             if branch_uid:
                 label = _branch_label(map_key, branch_uid, self._map_state.get(map_key))
@@ -1753,23 +1811,34 @@ class ChatSessionManager:
             receipt, clean = extract_receipt(text)
             receipt_valid = receipt is not None
             if receipt is None:
+                # 兜底不能替模型声称成功：没回执就只能是 partial。
+                # summary 取**尾部**（小模型习惯先寒暄，结论在最后）。
+                tail = text[-400:] if len(text) > 400 else text
+                write_tools = [t for t in dict.fromkeys(tools)
+                               if t in ("update_mindmap", "replace_mindmap", "set_image")]
                 receipt = {
-                    "status": "ok" if done else "partial",
-                    "summary": clean[:400],
-                    "changes": [],
+                    "status": "partial",
+                    "summary": tail,
+                    "changes": (["（无回执）本轮调用了：" + "、".join(write_tools)]
+                                if write_tools else []),
                     "evidence": [],
                     "open_questions": [],
                 }
+            reply = clean if receipt_valid else text
+            if len(reply) > MAX_REPLY_CHARS:
+                reply = reply[:MAX_REPLY_CHARS] + "…（已截断）"
             return {
                 "ok": True,
                 "map_key": map_key,
                 "branch_uid": branch_uid,
                 "agent": label,
                 "done": done,
+                "timed_out": timed_out,
                 "elapsed_sec": round(time.time() - started, 1),
-                "reply": clean if receipt_valid else text[:4000],
+                # receipt 放 reply 前面：调用方（MCP/扩展）按字数截断时先保回执
                 "receipt": receipt,
                 "receipt_valid": receipt_valid,
+                "reply": reply,
                 "tools_used": tools,
                 "trace_id": ctx.get("trace_id"),
                 "depth": ctx.get("depth"),
@@ -1781,6 +1850,9 @@ class ChatSessionManager:
                 self._call_ctxs.pop(skey, None)
             else:
                 self._call_ctxs[skey] = prev_ctx
+            # 根链结束 → 清 trace 计数，防 _TRACE_HOPS 常驻
+            if not prev_ctx and int(ctx.get("depth") or 0) == 0:
+                forget_trace(ctx.get("trace_id"))
             lock.release()
 
     def get_map_stats(self, map_key: str) -> dict:

@@ -68,8 +68,11 @@ GitHub Copilot、Claude Desktop、Cursor、Zed、Dify、n8n……同一份 serve
 
 ```
 Codex: search_nodes("Q2 分支") → get_subtree(uid)
-     → ask_agent(branch_uid, "把这里的结论整理成测试清单并写进子节点")
-     ← 助理改完图，返回它改了什么
+     → ask_agent(map_key, branch_uid,
+                 goal="把这里的结论整理成测试清单",
+                 ask="在子节点里逐条写出来，每条可验证",
+                 evidence="uid=..., 节点在 X 分支下")
+     ← {receipt:{status,summary,changes,open_questions}, receipt_valid:true}
 ```
 
 好处：写入始终发生在助理自己的分支会话里（有隔离、有历史、网页端能看到），外部客户端
@@ -266,8 +269,10 @@ CoMind 助理:  codex_status()                    # 先确认可用
 ```
 Codex:  search_nodes / get_subtree              # 读
         list_agents(map_key)                    # 看能派给谁
-        ask_agent(branch_uid, "整理成测试清单写进子节点")
-        ← {reply, tools_used, elapsed}
+        ask_agent(map_key, branch_uid,
+                  goal="整理成测试清单", ask="写进子节点，每条可验证",
+                  tried="...", blocker="...", evidence="...")
+        ← {receipt:{status,summary,changes,open_questions}, receipt_valid, trace_id}
 ```
 
 写入永远只发生在 B 链路（助理那一侧），A 链路只读 + 求建议。
