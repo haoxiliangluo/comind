@@ -86,6 +86,82 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Tool 1c: list_agents — 看这张图/别的图上有哪些助理（跨图编排的入口）
+  pi.registerTool({
+    name: "list_agents",
+    label: "List Agents",
+    description:
+      "列出某张脑图上的 AI 助理（root + 各分支）：branch_uid、分支名、是否正在回复。ask_agent 的 branch_uid 从这里取。可跨脑图查（只读）。",
+    parameters: Type.Object({
+      map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图" })),
+    }),
+    async execute(_toolCallId: string, params: { map_key?: string }) {
+      const target = String((params && params.map_key) || MAP_KEY).trim();
+      const raw = await apiFetch(`/api/chat/${encodeURIComponent(target)}/agents`);
+      return { content: [{ type: "text" as const, text: truncate(raw, 8000) }], details: {} };
+    },
+  });
+
+  // Tool 1d: ask_agent — 委派给别的助理（A→B→A 多轮编排）
+  // 交接包是必填结构化字段，不是自由文本：直接回答「让对方读全部上下文」的泥坑。
+  pi.registerTool({
+    name: "ask_agent",
+    label: "Ask Another Agent",
+    description:
+      "把活交给另一个节点助理（它可以改自己分支的图），同步等它跑完并返回结构化回执" +
+      "（status / summary / changes / open_questions）。同一回合可以多次调用，实现 A→B→A 多轮编排。" +
+      "交接包必须结构化：goal / tried / blocker / evidence / ask——只给结论和卡点，不要复述你的完整上下文。" +
+      "后端会做循环检测、层数限制和超时传播，被拒时不要重试同一条链。",
+    parameters: Type.Object({
+      goal: Type.String({ description: "要达成什么（一句话）" }),
+      ask: Type.String({ description: "要对方具体做什么：判断 / 改图 / 调研" }),
+      branch_uid: Type.String({ description: "目标助理的 branch_uid（来自 list_agents；空串 = 该图 root 助理）" }),
+      tried: Type.Optional(Type.String({ description: "你已经试过什么、各自结果如何" })),
+      blocker: Type.Optional(Type.String({ description: "具体卡在哪：报错原文 / 不一致的现象 / 复现步骤" })),
+      evidence: Type.Optional(Type.String({ description: "证据：文件:行、节点 uid、命令、日志片段" })),
+      map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图（跨图可用）" })),
+      timeout: Type.Optional(Type.Number({ description: "最长等待秒数（默认 300；后端会按上游剩余预算收紧）" })),
+    }),
+    async execute(
+      _toolCallId: string,
+      params: {
+        goal: string;
+        ask: string;
+        branch_uid: string;
+        tried?: string;
+        blocker?: string;
+        evidence?: string;
+        map_key?: string;
+        timeout?: number;
+      },
+    ) {
+      const target = String(params.map_key || MAP_KEY).trim();
+      const wait = Math.min(Math.max(Number(params.timeout) || 300, 30), 1800);
+      const body = {
+        map_key: target,
+        branch_uid: String(params.branch_uid || "").trim(),
+        timeout: wait,
+        brief: {
+          goal: params.goal || "",
+          tried: params.tried || "",
+          blocker: params.blocker || "",
+          evidence: params.evidence || "",
+          ask: params.ask || "",
+        },
+        // 后端据此续接调用链（stack / depth / deadline），模型填不进来
+        caller_map_key: MAP_KEY,
+        caller_branch_uid: BRANCH_UID,
+      };
+      const raw = await apiFetch(`/api/agent/task`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout((wait + 60) * 1000),
+      });
+      return { content: [{ type: "text" as const, text: truncate(raw, 12000) }], details: {} };
+    },
+  });
+
   // Tool 2: get_subtree — full subtree detail with breadcrumb path
   pi.registerTool({
     name: "get_subtree",

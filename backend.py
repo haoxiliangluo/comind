@@ -514,24 +514,62 @@ def api_chat_prompt(map_key: str, body: ChatPromptBody, request: Request):
     chat_manager.prompt(map_key, body.message, body.context, lang=lang, branch_uid=body.branch_uid, quote=body.quote)
     return {"status": "ok"}
 
+class BriefPayload(BaseModel):
+    """结构化交接包：只说“问题/卡点/排查方向”，不交接上下文。
+
+    字段不在模型层强制（否则缺失会变成 422），由端点校验并返回可读的 400（含正确格式）。
+    """
+    goal: str = ""
+    tried: str = ""
+    blocker: str = ""
+    evidence: str = ""
+    ask: str = ""
+
+
 class AgentTaskBody(BaseModel):
     map_key: str
-    message: str
+    message: str = ""
     branch_uid: str = ""
     timeout: float = 300
+    # 结构化交接包（推荐）：与 message 二选一，传了 brief 就走强制五段模板
+    brief: BriefPayload | None = None
+    # 发起方身份：助理之间委派时由 pi 扩展带上，后端据此续接调用链（外部客户端不用传）
+    caller_map_key: str = ""
+    caller_branch_uid: str = ""
+    # 外部客户端显式指定的调用链（一般不传；stack/depth 一律由后端校验，不信任入参）
+    call_ctx: dict | None = None
 
 @app.post("/api/agent/task")
 def api_agent_task(body: AgentTaskBody):
-    """同步委派：外部 AI（MCP 客户端）把任务交给节点 AI 助理执行（含改图）。
+    """同步委派：外部 AI（MCP 客户端）或上游助理把任务交给节点 AI 助理执行（含改图）。
 
     外部只读脑图 → 写入统一由助理代刀，保证隔离与审计（改动都落在助理自己的分支会话里）。
+    交接包（brief）与回执（receipt）是协议层硬约束：缺字段、超长、不合规一律 400，
+    不让模型靠 prompt 自觉。
     """
     _check_map_key(body.map_key)
-    if not (body.message or "").strip():
-        raise HTTPException(400, "message 不能为空 / message is required")
-    if len(body.message) > 30000:
+    message = (body.message or "").strip()
+    if body.brief is not None:
+        brief = body.brief.model_dump()
+        if not (brief.get("goal") or "").strip() or not (brief.get("ask") or "").strip():
+            raise HTTPException(400, "brief 必填 goal 与 ask（要说明目标和要对方做什么）")
+        if chat_service.brief_chars(brief) > chat_service.BRIEF_MAX_CHARS:
+            raise HTTPException(
+                400,
+                "交接包过长（限 %d 字符）：只给结论和证据，不要倒上下文" % chat_service.BRIEF_MAX_CHARS,
+            )
+        message = chat_service.format_brief(brief)
+    if not message:
+        raise HTTPException(400, "message 或 brief 必填 / message or brief is required")
+    if len(message) > 30000:
         raise HTTPException(400, "消息过长（限 30000 字符） / Message too long")
-    return chat_manager.run_task(body.map_key, body.branch_uid, body.message, timeout=body.timeout)
+    # 调用链自动续接：助理内部委派时，从它自己的 active ctx 续；外部客户端则新开一条
+    call_ctx = body.call_ctx
+    if not call_ctx and body.caller_map_key:
+        call_ctx = chat_manager.call_ctx_for(body.caller_map_key, body.caller_branch_uid)
+    return chat_manager.run_task(
+        body.map_key, body.branch_uid, message, timeout=body.timeout, call_ctx=call_ctx
+    )
 
 @app.get("/api/chat/{map_key}/events")
 def api_chat_events(map_key: str, branch: str = ""):

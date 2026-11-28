@@ -494,6 +494,118 @@ def _is_valid_pi_session_file(path: Path) -> bool:
     return False
 
 
+# ─── 交接包（brief）与回执（receipt）───────────────────────────────────────
+# 设计依据：助理之间只交接「问题/卡点/排查方向」，不交接上下文。
+# 发起方必须填结构化字段（不是自由文本），目标助理必须回结构化回执——
+# 这两条是**协议层硬约束**，不靠 prompt 软约定。
+BRIEF_FIELDS = ("goal", "tried", "blocker", "evidence", "ask")
+BRIEF_LABELS = {
+    "goal": "目标",
+    "tried": "已试过",
+    "blocker": "卡在哪",
+    "evidence": "证据",
+    "ask": "要你做什么",
+}
+BRIEF_MAX_CHARS = 6000
+RECEIPT_FIELDS = ("status", "summary", "changes", "evidence", "open_questions")
+RECEIPT_STATUSES = ("ok", "blocked", "partial")
+MAX_CALL_DEPTH = 3      # 嵌套委派层数（A→B→C→D 之后拒绝）
+MAX_CALL_HOPS = 6       # 单链累计委派次数
+MIN_CHILD_TIMEOUT = 15.0  # 剩余预算低于此值直接拒派，防父超时后子任务继续改图
+
+
+def format_brief(brief: dict) -> str:
+    """把结构化交接包渲染成固定五段提示（内部助理与外部 MCP 共用同一份模板）。"""
+    lines = []
+    for k in BRIEF_FIELDS:
+        val = str((brief or {}).get(k) or "").strip()
+        lines.append("【%s】%s" % (BRIEF_LABELS[k], val or "（未提供）"))
+    lines.append(
+        "\n交接约定：只给结论、证据和要对方做的事，不要索取或复述发起方的完整上下文。"
+        "完成后必须在回复**末尾**附一个 JSON 回执块（单独代码块，别夹在正文里）：\n"
+        '{"status":"ok|blocked|partial","summary":"一句话结论",'
+        '"changes":["你实际改了什么"],"evidence":["关键证据/命令/文件:行"],'
+        '"open_questions":["需要发起方确认的事"]}'
+    )
+    return "\n".join(lines)
+
+
+def brief_chars(brief: dict) -> int:
+    return sum(len(str((brief or {}).get(k) or "")) for k in BRIEF_FIELDS)
+
+
+def extract_receipt(reply: str) -> tuple[dict | None, str]:
+    """从回复末尾抓 JSON 回执：返回 (receipt, 去掉回执后的正文)。
+
+    容忍两种写法：```json 围栏块、正文末尾的裸 JSON。抓不到就给 None，
+    由调用方标 receipt_valid=False——不假装成功。
+    """
+    if not reply:
+        return None, ""
+    text = reply.strip()
+    candidates: list[tuple[int, str]] = []  # (截断位置, JSON 文本)
+
+    close = text.rfind("```")
+    if close > 0:
+        open_ = text.rfind("```", 0, close)
+        if open_ != -1:
+            body = text[open_ + 3:close].strip()
+            if body[:4].lower() == "json":
+                body = body[4:].strip()
+            candidates.append((open_, body))
+
+    brace = text.rfind("{")
+    if brace != -1:
+        candidates.append((brace, text[brace:]))
+
+    for cut, body in candidates:
+        try:
+            obj = json.loads(body)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if "summary" not in obj and "status" not in obj:
+            continue
+        receipt = {k: obj.get(k) for k in RECEIPT_FIELDS if k in obj}
+        status = str(receipt.get("status") or "ok").strip().lower()
+        receipt["status"] = status if status in RECEIPT_STATUSES else "ok"
+        return receipt, text[:cut].rstrip()
+    return None, text
+
+
+def new_call_ctx(timeout: float) -> dict:
+    """根调用链上下文（外部 MCP 发起时没有上游，自己开一条）。"""
+    return {
+        "trace_id": uuid.uuid4().hex[:12],
+        "stack": [],
+        "depth": 0,
+        "hops": 0,
+        "deadline_ts": time.time() + float(timeout or 300),
+    }
+
+
+def child_call_ctx(parent: dict | None, target_skey: str, timeout: float) -> dict:
+    """派生下一跳的调用上下文：继承 trace_id / stack，收紧 deadline。
+
+    由后端自动续接，不交模型手填——模型填的 ctx 一律不信任。
+    """
+    if not parent:
+        return new_call_ctx(timeout)
+    stack = list(parent.get("stack") or [])
+    deadline = min(
+        float(parent.get("deadline_ts") or 0) or float("inf"),
+        time.time() + float(timeout or 300),
+    )
+    return {
+        "trace_id": parent.get("trace_id") or uuid.uuid4().hex[:12],
+        "stack": stack + [target_skey],
+        "depth": int(parent.get("depth") or 0) + 1,
+        "hops": int(parent.get("hops") or 0) + 1,
+        "deadline_ts": deadline,
+    }
+
+
 def session_key(map_key: str, branch_uid: str = "") -> str:
     """多 agent 的会话键：map_key::branch_uid（root agent 的 branch_uid 为空串）。"""
     return f"{map_key}::{branch_uid}" if branch_uid else map_key
@@ -660,7 +772,9 @@ class ChatSession:
         # 把全量结果回灌进上下文省一个量级。
         tools = ("read,grep,find,ls,write,edit,bash,codemode,"
                  "get_mindmap,get_mindmap_diff,get_subtree,get_background,"
-                 "get_node_image,update_mindmap,replace_mindmap,web_fetch")
+                 "get_node_image,update_mindmap,replace_mindmap,web_fetch,"
+                 # 横向编排：看图上的助理 + 委派给它们（后端做环检测/限深/超时传播）
+                 "list_agents,ask_agent")
 
         cmd = list(PI_LAUNCH) + [
             "--mode", "rpc",
@@ -877,6 +991,9 @@ class ChatSessionManager:
         # 轮次 ops 收集器：skey → list[diff_entry]。mutation 现场直接记录，
         # 天然按 session 隔离，不需要事后快照对比推断 AI 做了什么。
         self._turn_ops: dict[str, list[dict]] = {}
+        # 调用链上下文：skey → call_ctx。该助理正在被委派执行时才有值，
+        # 它再向下委派时由后端取出来续接 stack/depth/deadline（模型不可见）。
+        self._call_ctxs: dict[str, dict] = {}
         # session 列表元数据缓存：path → (mtime, size, meta)。文件未变则复用，
         # 避免每次打开历史列表全量读 jsonl/turns（session 多时是卡顿主因）。
         self._session_meta_cache: dict[str, tuple[float, int, dict]] = {}
@@ -1535,27 +1652,67 @@ class ChatSessionManager:
     # ─── 外部委派（MCP 客户端 → 节点助理）───
     # 外部 AI（Codex/Copilot）只读脑图，写入交给这里：把任务发给指定分支的助理，
     # 等它跑完一轮，把回复文本 + 用到的工具 + 耗时回传。
+    def call_ctx_for(self, map_key: str, branch_uid: str = "") -> dict | None:
+        """取某助理当前的调用链上下文（它正在执行被委派的任务时才有）。"""
+        return self._call_ctxs.get(session_key(map_key, branch_uid))
+
     def run_task(self, map_key: str, branch_uid: str, message: str,
-                 timeout: float = 300, lang: str | None = None) -> dict:
-        """同步委派给某个分支的 AI 助理，返回本轮回复（可包含它自己改的图）。"""
+                 timeout: float = 300, lang: str | None = None,
+                 call_ctx: dict | None = None) -> dict:
+        """同步委派给某个分支的 AI 助理，返回本轮回复 + 结构化回执。
+
+        调用链防护（环/层数/超时）在这里做，不依赖模型自觉：
+        外部客户端传 call_ctx 或不传（后端自己开一条根链）；助理之间的嵌套委派
+        由后端从 _call_ctxs 自动续接，模型想填也填不进来。
+        """
         skey = session_key(map_key, branch_uid)
         if not message or not message.strip():
             return {"error": "message 不能为空"}
+
+        # ── 调用链防护 ──
+        parent_ctx = call_ctx or None
+        if parent_ctx:
+            stack = list(parent_ctx.get("stack") or [])
+            if skey in stack:
+                return {"error": "检测到循环委派：目标助理已在本调用链上", "code": "cycle_detected",
+                        "stack": stack}
+            if int(parent_ctx.get("depth") or 0) >= MAX_CALL_DEPTH:
+                return {"error": "委派层数超限（最多 %d 层），请自行汇总" % MAX_CALL_DEPTH,
+                        "code": "depth_exceeded"}
+            if int(parent_ctx.get("hops") or 0) >= MAX_CALL_HOPS:
+                return {"error": "单链委派次数超限（最多 %d 次），请自行汇总" % MAX_CALL_HOPS,
+                        "code": "hops_exceeded"}
+            remain = float(parent_ctx.get("deadline_ts") or 0) - time.time() - 5.0
+            if remain < MIN_CHILD_TIMEOUT:
+                return {"error": "上游剩余时间不足（< %d 秒），请自行汇总" % int(MIN_CHILD_TIMEOUT),
+                        "code": "deadline_exceeded", "remain_sec": round(remain, 1)}
+            timeout = min(float(timeout or 300), remain)
+        if parent_ctx:
+            ctx = child_call_ctx(parent_ctx, skey, timeout)
+        else:
+            ctx = new_call_ctx(timeout)
+            ctx["stack"] = [skey]
+
         lock = self._task_locks.setdefault(skey, threading.Lock())
         if not lock.acquire(blocking=False):
-            return {"error": "该助理正在处理另一个外部任务，稍后再试", "busy": True}
+            return {"error": "该助理正在处理另一个外部任务，稍后再试", "busy": True,
+                    "retryable": True}
+        prev_ctx = self._call_ctxs.get(skey)
         try:
             sess = self.get_or_spawn(map_key, branch_uid)
             if getattr(sess, "_in_turn", False):
-                return {"error": "该助理正在回复中（网页端或其他任务），稍后再试", "busy": True}
+                return {"error": "该助理正在回复中（网页端或其他任务），稍后再试", "busy": True,
+                        "retryable": True}
             q = sess.subscribe()
+            # 登记调用链：本助理这一轮内再委派时，后端据此续接 stack
+            self._call_ctxs[skey] = ctx
             started = time.time()
             parts: list[str] = []
             tools: list[str] = []
             done = False
             try:
                 self.prompt(map_key, message, None, lang=lang, branch_uid=branch_uid)
-                deadline = started + max(10.0, float(timeout or 300))
+                deadline = min(started + max(10.0, float(timeout or 300)), ctx["deadline_ts"])
                 while True:
                     remain = deadline - time.time()
                     if remain <= 0:
@@ -1590,6 +1747,19 @@ class ChatSessionManager:
             label = "root"
             if branch_uid:
                 label = _branch_label(map_key, branch_uid, self._map_state.get(map_key))
+
+            # ── 回执提取：强制结构化，拿不到就如实标 false ──
+            text = "".join(parts).strip()
+            receipt, clean = extract_receipt(text)
+            receipt_valid = receipt is not None
+            if receipt is None:
+                receipt = {
+                    "status": "ok" if done else "partial",
+                    "summary": clean[:400],
+                    "changes": [],
+                    "evidence": [],
+                    "open_questions": [],
+                }
             return {
                 "ok": True,
                 "map_key": map_key,
@@ -1597,10 +1767,20 @@ class ChatSessionManager:
                 "agent": label,
                 "done": done,
                 "elapsed_sec": round(time.time() - started, 1),
-                "reply": "".join(parts).strip(),
+                "reply": clean if receipt_valid else text[:4000],
+                "receipt": receipt,
+                "receipt_valid": receipt_valid,
                 "tools_used": tools,
+                "trace_id": ctx.get("trace_id"),
+                "depth": ctx.get("depth"),
+                "hops": ctx.get("hops"),
             }
         finally:
+            # 清理调用链登记（恢复上一层，嵌套委派不互相污染）
+            if prev_ctx is None:
+                self._call_ctxs.pop(skey, None)
+            else:
+                self._call_ctxs[skey] = prev_ctx
             lock.release()
 
     def get_map_stats(self, map_key: str) -> dict:

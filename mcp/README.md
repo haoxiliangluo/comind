@@ -26,7 +26,40 @@ GitHub Copilot、Claude Desktop、Cursor、Zed、Dify、n8n……同一份 serve
 | `get_subtree` | ✅ | 某个 uid 的完整子树（不截断），含面包屑路径 |
 | `get_background` | ✅ | 这张脑图的背景说明（主题/上下文/目标） |
 | `list_agents` | ✅ | 列这张图上的 AI 助理（root + 各分支节点），给出 `branch_uid` |
-| `ask_agent` | 委派 | **唯一的写入途径**：把任务交给指定助理执行（它可调研、思考、直接改图），同步返回回复 |
+| `ask_agent` | 委派 | **唯一的写入途径**：把任务交给指定助理执行（它可调研、思考、直接改图），同步返回回复 + 结构化回执 |
+
+### 交接包是强制的，不是建议
+
+`ask_agent` 的入参不是自由文本，而是五个字段（后端缺一个就 400，不给默认值）：
+
+```jsonc
+{
+  "map_key": "xxx.smm.json",
+  "branch_uid": "...",           // 省略 = 该图 root 助理
+  "goal": "要达成什么",           // 必填
+  "ask": "要它做什么",            // 必填
+  "tried": "已试过什么",          // 可选
+  "blocker": "卡在哪：报错/现象",   // 可选
+  "evidence": "文件:行、uid、日志"  // 可选
+}
+```
+
+目标助理必须在回复末尾附 JSON 回执 `{status, summary, changes, evidence, open_questions}`，
+后端解析后回传 `receipt` + `receipt_valid`；没按约定输出的会被标 `false` 且只保留正文截断，
+**不会把长上下文回灌给你**。
+
+### 调用链防护（后端强制，模型填不进来）
+
+嵌套委派时后端自动续接 trace，越界直接拒绝并返回错误码：
+
+| 错误码 | 触发条件 |
+|---|---|
+| `cycle_detected` | 目标助理已在本调用链上（A→B→A） |
+| `depth_exceeded` | 嵌套超过 3 层 |
+| `hops_exceeded` | 单链累计超过 6 次委派 |
+| `deadline_exceeded` | 上游剩余预算 < 15 秒 |
+
+`busy` 是唯一可重试的情况（目标助理正在回另一头），退避 2~5 秒重试一次即可；其他错误换思路，别重试同一条链。
 
 ### 为什么写入要绕一层
 

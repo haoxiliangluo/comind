@@ -129,27 +129,40 @@ def tool_list_agents(args: dict) -> str:
 
 
 def tool_ask_agent(args: dict) -> str:
-    """把任务交给某个节点助理执行（它可以改图），同步等它跑完并返回回复。"""
+    """把任务交给某个节点助理执行（它可以改图），同步等它跑完并返回结构化回执。"""
     mk = _need(args, "map_key")
-    task = _need(args, "task") or _need(args, "message")
-    if not mk or not task:
-        return json.dumps({"error": "需要 map_key 和 task"}, ensure_ascii=False)
+    goal = _need(args, "goal")
+    ask = _need(args, "ask")
+    if not mk or not goal or not ask:
+        return json.dumps({
+            "error": "需要 map_key + goal + ask。交接包是结构化的：goal / tried / blocker / evidence / ask"
+                     "（只给结论与卡点，不要把整段上下文倒过来）",
+        }, ensure_ascii=False)
     try:
         wait = float(args.get("timeout") or 300)
     except (TypeError, ValueError):
         wait = 300.0
     wait = max(30.0, min(wait, 1800.0))
-    return _http(
-        "POST",
-        "/api/agent/task",
-        {
-            "map_key": mk,
-            "message": task,
-            "branch_uid": (args.get("branch_uid") or "").strip(),
-            "timeout": wait,
+    body = {
+        "map_key": mk,
+        "branch_uid": (args.get("branch_uid") or "").strip(),
+        "timeout": wait,
+        "brief": {
+            "goal": goal,
+            "tried": _need(args, "tried") or "",
+            "blocker": _need(args, "blocker") or "",
+            "evidence": _need(args, "evidence") or "",
+            "ask": ask,
         },
-        timeout=wait + 60.0,  # HTTP 超时要比任务超时宽，否则协议层先断
-    )
+    }
+    raw = _http("POST", "/api/agent/task", body, timeout=wait + 60.0)
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return raw
+    if isinstance(obj, dict) and obj.get("ok") and obj.get("receipt_valid") is False:
+        obj["_hint"] = "目标助理没按约定输出 JSON 回执，receipt 是后端兜底的——请核对 reply 再决定下一步"
+    return json.dumps(obj, ensure_ascii=False)
 
 
 # ─── 工具清单（MCP 标准 JSON Schema）──────────────────────────────────────────
@@ -234,19 +247,25 @@ def _tools() -> list[dict]:
             "name": "ask_agent",
             "description": (
                 "把任务交给脑图里的 AI 助理执行（同步等待，助理可以调研、思考并**直接改图**），"
-                "返回它的回复文本 + 用到的工具 + 耗时。这是**唯一的写入途径**：外部客户端自己不能改图。"
-                "branch_uid 省略 = 整张图的 root 助理；指定则在那条分支上干活。"
-                "适合：“把这张图的 X 分支整理成 Y” 这类需要调用脑图工具的任务。"
+                "返回结构化回执：status / summary / changes / evidence / open_questions，"
+                "外加 receipt_valid 标记回执是否合规。这是**唯一的写入途径**：外部客户端自己不能改图。"
+                "交接包必须结构化（goal / tried / blocker / evidence / ask）——只给结论和卡点，"
+                "不要把整段对话上下文倒过来。同一回合可多次调用实现多轮编排；"
+                "被 cyclic/depth/deadline 拒绝时换思路，不要重试同一条链。"
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "map_key": {"type": "string", "description": "脑图文件名"},
-                    "task": {"type": "string", "description": "要助理做的事（自然语言，它会看脑图上下文）"},
+                    "goal": {"type": "string", "description": "要达成什么（一句话）"},
+                    "ask": {"type": "string", "description": "要助理具体做什么：判断 / 改图 / 调研"},
                     "branch_uid": {"type": "string", "description": "交给哪个节点助理（来自 list_agents）；省略=root"},
+                    "tried": {"type": "string", "description": "已试过什么、各自结果"},
+                    "blocker": {"type": "string", "description": "具体卡在哪：报错原文 / 现象 / 复现步骤"},
+                    "evidence": {"type": "string", "description": "证据：文件:行、节点 uid、命令、日志片段"},
                     "timeout": {"type": "number", "description": "最长等待秒数，默认 300，上限 1800"},
                 },
-                "required": ["map_key", "task"],
+                "required": ["map_key", "goal", "ask"],
                 "additionalProperties": False,
             },
         },

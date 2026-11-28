@@ -72,11 +72,38 @@ def _detect_error(text: str) -> str | None:
     return None
 
 
+CODEX_BRIEF_FIELDS = (
+    ("goal", "目标"),
+    ("tried", "已试过"),
+    ("blocker", "卡在哪"),
+    ("evidence", "证据"),
+    ("assumption", "假设"),
+    ("ask", "要它做什么"),
+    ("avoid", "别重复"),
+)
+
+
+def _compose_brief(args: dict) -> str:
+    """优先用结构化字段拼 brief；没填结构化字段时退回自由文本 brief/task/prompt。"""
+    parts = []
+    for key, label in CODEX_BRIEF_FIELDS:
+        val = str((args or {}).get(key) or "").strip()
+        if val:
+            parts.append("【%s】%s" % (label, val))
+    if parts:
+        return "\n".join(parts)
+    raw = (args or {}).get("brief") or (args or {}).get("task") or (args or {}).get("prompt")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
 def tool_ask_codex(args: dict) -> str:
-    brief = (args or {}).get("brief") or (args or {}).get("task") or (args or {}).get("prompt")
-    if not isinstance(brief, str) or not brief.strip():
-        return _fail("需要 brief（结构化交接包）。先自己整理：目标 / 已试过什么 / 卡在哪 / 证据 / 你的假设 / 要它做什么")
-    brief = brief.strip()
+    brief = _compose_brief(args)
+    if not brief:
+        return _fail(
+            "需要结构化交接包：goal（目标）+ ask（要它做什么）必填，"
+            "可选 tried / blocker / evidence / assumption / avoid。"
+            "不要倒整个上下文。"
+        )
     hint_truncated = False
     if len(brief) > MAX_BRIEF_CHARS:
         brief = brief[:MAX_BRIEF_CHARS]
@@ -160,16 +187,25 @@ TOOLS = [
         "name": "ask_codex",
         "description": (
             "把卡点交给本机 Codex（gpt-6.x，能力比本机 agent 强）处理，同步等它返回。"
-            "**必须传结构化 brief，不要倒整个上下文**："
-            "【目标】要解决什么｜【已试过】做过哪些尝试、结果如何｜【卡在哪】具体的报错/现象｜"
-            "【证据】文件:行、日志片段、节点 uid｜【假设】你怀疑的原因｜【要它做什么】判断/写代码/给方案｜"
-            "【别重复】已经排除的路径。"
+            "**交接包结构化，不要倒整个上下文**：必填 goal（要解决什么）+ ask（判断/写代码/给方案），"
+            "可选 tried（已试过什么及结果）/ blocker（报错原文、现象、复现步骤）/ "
+            "evidence（文件:行、日志、节点 uid）/ assumption（你的怀疑）/ avoid（已排除的路径）。"
             "适合：本地 agent 反复试错仍无进展、需要更强推理、需要写一段它搞不定的代码。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "brief": {"type": "string", "description": "结构化交接包（≤8000 字符），见工具说明的六段结构"},
+                "goal": {"type": "string", "description": "要解决什么（一句话）"},
+                "ask": {"type": "string", "description": "要它做什么：判断 / 写代码 / 给方案"},
+                "tried": {"type": "string", "description": "做过哪些尝试、各自结果"},
+                "blocker": {"type": "string", "description": "具体的报错原文 / 现象 / 复现步骤"},
+                "evidence": {"type": "string", "description": "文件:行、日志片段、节点 uid、命令"},
+                "assumption": {"type": "string", "description": "你怀疑的原因（可以多条）"},
+                "avoid": {"type": "string", "description": "已经排除的路径，别再重复"},
+                "brief": {
+                    "type": "string",
+                    "description": "（兼容旧写法）自由文本交接包；新代码请用上面的结构化字段",
+                },
                 "workdir": {"type": "string", "description": "Codex 的工作目录（默认当前项目目录）"},
                 "model": {"type": "string", "description": "指定 Codex 模型（可选，默认交给 codex 选择）"},
                 "timeout": {"type": "number", "description": "最长等待秒数，默认 900，上限 1800"},
@@ -178,7 +214,7 @@ TOOLS = [
                     "description": "允许 Codex 跳过沙箱执行命令（危险，仅在需要它实际改动系统时）",
                 },
             },
-            "required": ["brief"],
+            "required": [],
             "additionalProperties": False,
         },
     },
