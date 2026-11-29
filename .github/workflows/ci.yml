@@ -99,6 +99,11 @@ jobs:
           npm ci --no-audit --fund=false
           npm run build
 
+      - name: Write version from tag
+        shell: pwsh
+        run: |
+          $env:GITHUB_REF -replace '^refs/tags/v', '' | Set-Content -Encoding ASCII VERSION
+
       - name: Package Windows builds
         shell: pwsh
         run: |

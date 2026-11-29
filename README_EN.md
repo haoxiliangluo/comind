@@ -124,6 +124,13 @@ You can also double-click [install.cmd](windows/install.cmd) or run [update.cmd]
 
 For daily startup, double-click [start.cmd](windows/start.cmd); to stop the backend, double-click [stop.cmd](windows/stop.cmd). To start CoMind automatically after Windows login, run [service-install.cmd](windows/service-install.cmd); to remove autostart, run [service-uninstall.cmd](windows/service-uninstall.cmd). To inspect the current state, run [status.cmd](windows/status.cmd). To run a local smoke test, run [test.cmd](windows/test.cmd).
 
+The repository root also ships a [start.cmd](start.cmd) launcher that does not hardcode where `start.ps1` lives (`windows\start.ps1` → `.\start.ps1` → whole-tree search), so moving the scripts folder can never break a shortcut or the logon task. The autostart task registered by `service-install.cmd` targets it:
+
+```bat
+start.cmd                REM start, then open the browser
+start.cmd -NoBrowser     REM start without opening the browser
+```
+
 The Windows source deployment stores runtime data in `%LOCALAPPDATA%\CoMind`:
 - `private\keys.json`: model API keys
 - `chat-sessions\`: AI sessions

@@ -126,6 +126,13 @@ powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 
 日常启动可以直接双击 [start.cmd](windows/start.cmd)，停止服务可以双击 [stop.cmd](windows/stop.cmd)。想要登录 Windows 后自动后台启动，可以运行 [service-install.cmd](windows/service-install.cmd)；取消自启动运行 [service-uninstall.cmd](windows/service-uninstall.cmd)。查看运行状态运行 [status.cmd](windows/status.cmd)，做一次本机冒烟测试运行 [test.cmd](windows/test.cmd)。
 
+仓库根目录还有一个 [start.cmd](start.cmd)：它不写死 `start.ps1` 的位置（按 `windows\start.ps1` → `.\start.ps1` → 全树搜索的顺序定位），所以以后调整 `windows\` 里的脚本目录不会让快捷方式或计划任务失效。`service-install.cmd` 注册的登录自启动任务也指向它：
+
+```bat
+start.cmd                REM 启动并打开浏览器
+start.cmd -NoBrowser     REM 启动但不打开浏览器
+```
+
 Windows 版会把运行数据放在 `%LOCALAPPDATA%\CoMind`：
 - `private\keys.json`：模型 API key
 - `chat-sessions\`：AI 会话

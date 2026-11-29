@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $TaskName = 'CoMind'
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+$ScriptsDir = Split-Path $PSCommandPath
 
 function Write-Info([string]$Message) {
     Write-Host "[comind-service] $Message" -ForegroundColor Green
@@ -35,4 +36,4 @@ if (Test-Path $StartupShortcut) {
     Write-Info "Removed startup folder shortcut: $StartupShortcut"
 }
 
-& (Join-Path $Root 'stop.ps1')
+& (Join-Path $ScriptsDir 'stop.ps1')

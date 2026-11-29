@@ -4,6 +4,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+# requirements.txt ships next to this script (windows\), not at the repo root.
+$ScriptsDir = Split-Path $PSCommandPath
 Set-Location $Root
 
 function Write-Info([string]$Message) {
@@ -148,10 +150,22 @@ if (-not (Test-Path $VenvPython)) {
 }
 
 Write-Info 'Installing backend dependencies...'
+# Prefer windows\requirements.txt; fall back to the repo root for older layouts.
+$Requirements = @(
+    (Join-Path $ScriptsDir 'requirements.txt'),
+    (Join-Path $Root 'requirements.txt')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $Requirements) {
+    Fail 'requirements.txt not found. Expected windows\requirements.txt.'
+}
 & $VenvPython -m pip install --upgrade pip
-& $VenvPython -m pip install -r (Join-Path $Root 'requirements.txt')
-if (Test-Path (Join-Path $Root 'requirements-dev.txt')) {
-    & $VenvPython -m pip install -r (Join-Path $Root 'requirements-dev.txt')
+& $VenvPython -m pip install -r $Requirements
+$DevRequirements = @(
+    (Join-Path $ScriptsDir 'requirements-dev.txt'),
+    (Join-Path $Root 'requirements-dev.txt')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($DevRequirements) {
+    & $VenvPython -m pip install -r $DevRequirements
 }
 
 $PiRuntime = Join-Path $DataRoot 'pi-runtime'

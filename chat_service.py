@@ -829,7 +829,16 @@ class ChatSession:
             "--tools", tools,
         ]
         if system_prompt:
-            cmd += ["--append-system-prompt", system_prompt]
+            # Windows 上 pi 是 .cmd，必须经 cmd.exe 启动，而 cmd.exe 的命令行
+            # 上限是 8191 字符；整段 prompt（约 9k）拼进去会直接报
+            # "The command line is too long."，pi 一起就死 → session not alive。
+            # pi 的 --append-system-prompt 支持传文件，落盘后只传路径即可。
+            try:
+                prompt_path = Path(self.session_file).with_suffix(".prompt.md")
+                prompt_path.write_text(system_prompt, encoding="utf-8")
+                cmd += ["--append-system-prompt", str(prompt_path)]
+            except OSError:
+                cmd += ["--append-system-prompt", system_prompt]
 
         popen_kwargs = {
             "stdin": subprocess.PIPE,

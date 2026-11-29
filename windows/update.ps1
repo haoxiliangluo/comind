@@ -3,4 +3,5 @@ param(
 )
 
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
-& (Join-Path $Root 'install.ps1') -NoLaunch:$NoLaunch
+$ScriptsDir = Split-Path $PSCommandPath
+& (Join-Path $ScriptsDir 'install.ps1') -NoLaunch:$NoLaunch

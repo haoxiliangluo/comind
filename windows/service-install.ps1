@@ -4,9 +4,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+# 脚本都在 windows\ 下；以前这里按仓库根拼路径，脚本搬家后就全断了。
+$ScriptsDir = Split-Path $PSCommandPath
 $TaskName = 'CoMind'
-$StartScript = Join-Path $Root 'start.ps1'
-$ServiceRunner = Join-Path $Root 'service-run.cmd'
+# 稳定入口：仓库根的 start.cmd 自己定位 windows\start.ps1，
+# 以后再调整 windows\ 里的脚本也不会让这个计划任务失效。
+$Launcher = Join-Path $Root 'start.cmd'
+$StartScript = Join-Path $ScriptsDir 'start.ps1'
+$ServiceRunner = Join-Path $ScriptsDir 'service-run.cmd'
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 $BuiltApp = Join-Path $Root 'dist\js\app.js'
 
@@ -40,12 +45,20 @@ if (-not (Test-Path $BuiltApp)) {
 }
 
 $PowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$Args = "-NoProfile -ExecutionPolicy Bypass -File `"$StartScript`" -NoBrowser"
+# 优先让任务直接执行根目录启动器（自定位 start.ps1）；没有启动器时退回旧方式。
+if (Test-Path $Launcher) {
+    $TaskExecute = $Launcher
+    $TaskArguments = '-NoBrowser'
+}
+else {
+    $TaskExecute = $PowerShell
+    $TaskArguments = "-NoProfile -ExecutionPolicy Bypass -File `"$StartScript`" -NoBrowser"
+}
 $Installed = $false
 $InstallMethod = ''
 
 try {
-    $Action = New-ScheduledTaskAction -Execute $PowerShell -Argument $Args -WorkingDirectory $Root
+    $Action = New-ScheduledTaskAction -Execute $TaskExecute -Argument $TaskArguments -WorkingDirectory $Root
     $Trigger = New-ScheduledTaskTrigger -AtLogOn
     $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0)
     $CurrentUser = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }

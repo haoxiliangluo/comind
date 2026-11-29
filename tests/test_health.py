@@ -1,21 +1,45 @@
 """check_runtime 部署自检测试（旧 node 场景复现：install.sh 静默失败 → 前端误报未配置）。"""
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import chat_service
 
 
-def _fake_bin(script: str) -> str:
-    """生成一个可执行假二进制（脚本内容由调用方给）。"""
-    p = Path(f"/tmp/fake-{abs(hash(script))}")
-    p.write_text(script, encoding="utf-8")
+def _fake_bin(stdout: str = "", stderr: str = "", code: int = 0) -> str:
+    """生成一个可执行的假 pi 二进制。
+
+    POSIX 写带 shebang 的脚本；Windows 不能执行 shebang 脚本，改写为等价的
+    .cmd 批处理（chat_service 在 Windows 上本来也是通过 PATHEXT 调 pi.cmd）。
+    """
+    root = Path(tempfile.mkdtemp(prefix="comind-fake-pi-"))
+    if os.name == "nt":
+        lines = ["@echo off"]
+        if stdout:
+            lines.append(f"echo {stdout}")
+        if stderr:
+            lines.append(f"echo {stderr} 1>&2")
+        lines.append(f"exit /b {code}")
+        p = root / "fake-pi.cmd"
+        p.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        return str(p)
+
+    lines = ["#!/bin/bash"]
+    if stdout:
+        lines.append(f"echo '{stdout}'")
+    if stderr:
+        lines.append(f'echo "{stderr}" >&2')
+    lines.append(f"exit {code}")
+    p = root / "fake-pi"
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     p.chmod(0o755)
     return str(p)
 
 
 def test_check_runtime_ok_when_pi_works(monkeypatch):
     """pi --version 正常 → ok=True。"""
-    fake = _fake_bin("#!/bin/bash\necho '0.99.9'\n")
+    fake = _fake_bin(stdout="0.99.9")
     monkeypatch.setattr(chat_service, "PI_LAUNCH", [fake])
     r = chat_service.check_runtime()
     assert r["ok"] is True
@@ -24,7 +48,10 @@ def test_check_runtime_ok_when_pi_works(monkeypatch):
 
 def test_check_runtime_catches_syntax_error_node_too_old(monkeypatch):
     """node 18 跑 pi 崩溃（SyntaxError: Unexpected token 'with'）→ ok=False + 明确错误含 node 版本提示。"""
-    fake = _fake_bin("#!/bin/bash\necho \"node:internal/modules/esm/loader:1234 SyntaxError: Unexpected token 'with'\" >&2\nexit 1\n")
+    fake = _fake_bin(
+        stderr="node:internal/modules/esm/loader:1234 SyntaxError: Unexpected token 'with'",
+        code=1,
+    )
     monkeypatch.setattr(chat_service, "PI_LAUNCH", [fake])
 
     def fake_node(*args, **kwargs):

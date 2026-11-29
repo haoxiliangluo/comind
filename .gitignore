@@ -11,6 +11,8 @@ __pycache__/
 data/
 private/
 .pytest_cache/
+# windows\test.ps1 的 pytest 临时目录（含 pycache），不应入库
+.test-tmp/
 *.log
 dist-release/
 *.bak

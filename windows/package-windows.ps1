@@ -8,6 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+# requirements.txt ships next to this script (windows\), not at the repo root.
+$ScriptsDir = Split-Path $PSCommandPath
 Set-Location $Root
 
 function Write-Info([string]$Message) {
@@ -263,6 +265,11 @@ $Version = (Get-Content -Path (Join-Path $Root 'VERSION') -Raw).Trim()
 if (-not $Version) {
     $Version = 'dev'
 }
+# CI builds on a tag in a standalone checkout, where VERSION can lag the tag.
+# Prefer the tag so package names and the bundled VERSION match the release.
+if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') {
+    $Version = $Matches[1]
+}
 
 $ReleaseRoot = Join-Path $Root $ReleaseDir
 $BuildRoot = Join-Path $ReleaseRoot '_build'
@@ -316,8 +323,16 @@ if (-not (Test-Path (Join-Path $Root 'dist\js\app.js'))) {
 }
 
 Write-Info 'Installing backend build dependencies...'
+# Prefer windows\requirements.txt; fall back to the repo root for older layouts.
+$Requirements = @(
+    (Join-Path $ScriptsDir 'requirements.txt'),
+    (Join-Path $Root 'requirements.txt')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $Requirements) {
+    Fail 'requirements.txt not found. Expected windows\requirements.txt.'
+}
 & $Python -m pip install --upgrade pip
-& $Python -m pip install -r (Join-Path $Root 'requirements.txt')
+& $Python -m pip install -r $Requirements
 & $Python -m pip install pyinstaller
 
 Write-Info 'Building CoMind.exe with PyInstaller...'
@@ -332,6 +347,7 @@ Write-Info 'Building CoMind.exe with PyInstaller...'
     --add-data "dist;dist" `
     --add-data "ai-assistant;ai-assistant" `
     --add-data "pi-ext;pi-ext" `
+    --add-data "vendor;vendor" `
     --add-data "index.html;." `
     --add-data "map-switcher.js;." `
     --add-data "VERSION;." `
@@ -496,6 +512,7 @@ $requiredUserFiles = @(
     (Join-Path $UserRoot 'CoMind.exe'),
     (Join-Path $UserRoot '_internal\index.html'),
     (Join-Path $UserRoot '_internal\map-switcher.js'),
+    (Join-Path $UserRoot '_internal\vendor\katex.min.js'),
     $PiCli
 )
 foreach ($requiredFile in $requiredUserFiles) {
@@ -510,6 +527,7 @@ Assert-ZipContainsEntries $UserZip @(
     'CoMind/CoMind.exe',
     'CoMind/_internal/index.html',
     'CoMind/_internal/map-switcher.js',
+    'CoMind/_internal/vendor/katex.min.js',
     'CoMind/p/a/dist/cli.js'
 )
 Assert-ZipEntryPathLengths $UserZip 190
