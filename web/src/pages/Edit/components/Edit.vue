@@ -282,6 +282,47 @@ export default {
       this.mindMap.resize()
     },
 
+    // 保存的视图变换（view_data_change 落盘）记录的是「上次窗口尺寸下的位置」。
+    // 换了屏幕或窗口大小后，整张图可能落在视口之外——表现为画布一片空白，而
+    // 缩放条还显示旧值（比如 20%）。首帧渲染后检查是否有任一节点可见，全都不
+    // 可见就 fit 到当前窗口：既修掉空白，又不会打扰「上次正聚焦在某分支」的情况。
+    ensureVisibleOnFirstRender() {
+      let checked = false
+      const check = () => {
+        if (checked) return
+        checked = true
+        const container = this.$refs.mindMapContainer
+        if (!container) return
+        const box = container.getBoundingClientRect()
+        if (!box.width || !box.height) return
+        let nodes = []
+        try {
+          nodes = container.querySelectorAll('g.smm-node')
+        } catch (e) {
+          nodes = []
+        }
+        if (!nodes.length) return
+        let visible = false
+        for (let i = 0; i < nodes.length; i++) {
+          const rect = nodes[i].getBoundingClientRect()
+          if (!rect.width && !rect.height) continue
+          if (
+            rect.right > box.left &&
+            rect.left < box.right &&
+            rect.bottom > box.top &&
+            rect.top < box.bottom
+          ) {
+            visible = true
+            break
+          }
+        }
+        if (!visible) this.mindMap.view.fit()
+      }
+      this.mindMap.on('node_tree_render_end', check)
+      // 兜底：渲染事件万一在绑定之前就已经发过，下一帧再判一次
+      this.$nextTick(() => setTimeout(check, 300))
+    },
+
     // 显示loading
     handleShowLoading() {
       this.enableShowLoading = true
@@ -473,6 +514,8 @@ export default {
           this.$bus.$emit(event, ...args)
         })
       })
+      // 恢复的视图可能落在视口外（换了窗口尺寸），首帧后自动纠正
+      this.ensureVisibleOnFirstRender()
       this.bindSaveEvent()
       // 如果应用被接管，那么抛出事件传递思维导图实例
       if (window.takeOverApp) {
