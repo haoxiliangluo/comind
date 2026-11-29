@@ -290,7 +290,7 @@ $Python = Resolve-Executable @(
     (Get-Command py -ErrorAction SilentlyContinue).Source
 )
 if (-not $Python) {
-    Fail 'Python is required. Run install.cmd first or install Python 3.12+.'
+    Fail 'Python is required. Run windows\install.ps1 first or install Python 3.12+.'
 }
 
 $Npm = Resolve-Executable @(
@@ -319,7 +319,7 @@ if (-not $SkipWebBuild) {
 }
 
 if (-not (Test-Path (Join-Path $Root 'dist\js\app.js'))) {
-    Fail 'Built web assets are missing. Run install.cmd or rerun package-windows.ps1 without -SkipWebBuild.'
+    Fail 'Built web assets are missing. Run windows\install.ps1 or rerun package-windows.ps1 without -SkipWebBuild.'
 }
 
 Write-Info 'Installing backend build dependencies...'

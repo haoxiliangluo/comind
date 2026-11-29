@@ -46,13 +46,12 @@ bash install.sh comind-<版本>-linux-x86_64.tar.gz
 
 ```powershell
 cd comind-<版本>-windows-x86_64-dev
-.\windows\install.cmd        # 首次安装或重建依赖
-.\windows\start.cmd          # 启动
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1   # 首次安装或重建依赖
+powershell -ExecutionPolicy Bypass -File .\windows\start.ps1     # 启动
 ```
 
-日常命令：`windows\start.cmd` / `windows\stop.cmd` / `windows\status.cmd` / `windows\test.cmd`；登录自启动 `windows\service-install.cmd`（取消 `windows\service-uninstall.cmd`）。
+日常命令：`windows\start.ps1` / `windows\stop.ps1`；登录自启动 `windows\install-autostart.ps1`（取消加 `-Remove`）。
 
-> 详细使用说明见 [WINDOWS_QUICKSTART.md](WINDOWS_QUICKSTART.md)。
 
 ## 架构
 
@@ -118,19 +117,31 @@ pytest                      # 脑图 diff/apply/ops + pi 工作流
 powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 ```
 
-也可以直接双击 [install.cmd](windows/install.cmd) 或运行 [update.cmd](windows/update.cmd)。Windows 方案会自动完成这些事：
+Windows 源码部署脚本会自动完成这些事：
 1. 创建 `.venv` 并安装后端依赖
 2. 安装或复用 Node.js，然后安装 `pi-coding-agent`
 3. 构建前端到 `dist/`，并同步根目录 `index.html`
 4. 启动后端并把日志写到 `%LOCALAPPDATA%\CoMind\comind.log`
 
-日常启动可以直接双击 [start.cmd](windows/start.cmd)，停止服务可以双击 [stop.cmd](windows/stop.cmd)。想要登录 Windows 后自动后台启动，可以运行 [service-install.cmd](windows/service-install.cmd)；取消自启动运行 [service-uninstall.cmd](windows/service-uninstall.cmd)。查看运行状态运行 [status.cmd](windows/status.cmd)，做一次本机冒烟测试运行 [test.cmd](windows/test.cmd)。
+日常启动/停止使用：
 
-仓库根目录还有一个 [start.cmd](start.cmd)：它不写死 `start.ps1` 的位置（按 `windows\start.ps1` → `.\start.ps1` → 全树搜索的顺序定位），所以以后调整 `windows\` 里的脚本目录不会让快捷方式或计划任务失效。`service-install.cmd` 注册的登录自启动任务也指向它：
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\start.ps1
+powershell -ExecutionPolicy Bypass -File .\windows\stop.ps1
+```
+
+也可以直接用仓库根目录的 [start.cmd](start.cmd)：它不写死 `start.ps1` 的位置（按 `windows\start.ps1` → `.\start.ps1` → 全树搜索的顺序定位），所以以后调整 `windows\` 里的脚本目录不会让快捷方式或计划任务失效：
 
 ```bat
 start.cmd                REM 启动并打开浏览器
 start.cmd -NoBrowser     REM 启动但不打开浏览器
+```
+
+需要登录时自动启动，用 [install-autostart.ps1](windows/install-autostart.ps1) 注册计划任务（指向 `start.cmd`，可重复执行，换机器或换目录后重跑一次即可）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install-autostart.ps1          # 注册 / 更新
+powershell -ExecutionPolicy Bypass -File .\windows\install-autostart.ps1 -Remove  # 取消
 ```
 
 Windows 版会把运行数据放在 `%LOCALAPPDATA%\CoMind`：
@@ -141,16 +152,16 @@ Windows 版会把运行数据放在 `%LOCALAPPDATA%\CoMind`：
 
 如果环境里有 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 指向 `127.0.0.1:9` 这类失效占位代理，后端会默认不传给 pi，避免 AI 返回 `Connection error`。确实需要让 pi 使用系统代理时，启动前设置 `SMM_PI_USE_SYSTEM_PROXY=1`。
 
-更新时重新执行 [install.ps1](windows/install.ps1) 或 [update.ps1](windows/update.ps1)，脚本会先停掉旧进程再重新构建并启动。
+更新时重新执行 [install.ps1](windows/install.ps1)，脚本会先停掉旧进程再重新构建并启动。
 
 ### Windows 发布打包
 
-维护者可以运行 [package-windows.cmd](windows/package-windows.cmd) 生成两类 Windows 包：
+维护者可以运行 [package-windows.ps1](windows/package-windows.ps1) 生成两类 Windows 包：
 
 - `comind-<version>-windows-x86_64.zip`：给普通用户，解压后双击 `Start CoMind.cmd` 即可使用，内置 `CoMind.exe`、前端资源、便携 Node 和 pi runtime，不要求用户安装 Python / git / Node。
-- `comind-<version>-windows-x86_64-dev.zip`：给 Windows 开发者或部署者，保留源码和一键脚本，解压后运行 `windows\install.cmd` 即可部署。
+- `comind-<version>-windows-x86_64-dev.zip`：给 Windows 开发者或部署者，保留源码和一键脚本，解压后运行 `windows\install.ps1` 即可部署。
 
-Windows 包的使用入口见 [WINDOWS_QUICKSTART.md](WINDOWS_QUICKSTART.md)。详细构建说明、前置要求和离线 Node 包用法见 [WINDOWS_PACKAGING.md](windows/WINDOWS_PACKAGING.md)。
+更详细的构建参数和离线 Node 包用法见 [package-windows.ps1](windows/package-windows.ps1)。
 
 ## 数据与隐私
 

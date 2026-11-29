@@ -81,7 +81,7 @@ New-Item -ItemType Directory -Force -Path $MapRoot | Out-Null
 
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 if (-not (Test-Path $Python)) {
-    throw "Python venv not found. Run install.cmd first."
+    throw "Python venv not found. Run windows\install.ps1 first."
 }
 
 $BuiltApp = Join-Path $Root 'dist\js\app.js'
