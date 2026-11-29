@@ -127,7 +127,9 @@ $env:SMM_MAP_DIR = $MapRoot
 $env:SMM_CHAT_SESSION_DIR = $SessionRoot
 
 Write-Info 'Starting backend...'
-$Process = Start-Process -FilePath $Python -ArgumentList 'backend.py' -WorkingDirectory $Root -PassThru -WindowStyle Hidden
+# 把后端输出落盘：否则隐藏窗口启动后一旦起不来，日志里什么都没有（实测踩过）。
+$BackendErrLog = Join-Path $DataRoot 'comind.err.log'
+$Process = Start-Process -FilePath $Python -ArgumentList 'backend.py' -WorkingDirectory $Root -PassThru -WindowStyle Hidden -RedirectStandardOutput $LogFile -RedirectStandardError $BackendErrLog
 
 $Url = "http://127.0.0.1:$($env:SMM_PORT)"
 $Ready = $false
@@ -143,17 +145,19 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 
 if (-not $Ready) {
-    Write-Warn "Backend did not become ready. Check log: $LogFile"
+    Write-Warn "Backend did not become ready. Check log: $LogFile and $BackendErrLog"
     exit 1
 }
 
+# 记录真正在监听端口的 PID：venv 的 python.exe 只是转发器，会再拉起真正的
+# 解释器。记转发器 PID 的话，下次启动杀的是转发器，监听进程变孤儿继续占端口，
+# 新实例就绑不上（表现为"起了但没监听"）。
 $ListenerPid = Get-ListeningPid $env:SMM_PORT
-if ($ListenerPid -and $ListenerPid -ne $Process.Id) {
-    Write-Warn "Port $($env:SMM_PORT) is held by PID $ListenerPid, not the process we started; pid file not written."
-    $ListenerPid = $null
-}
 if (-not $ListenerPid) {
     $ListenerPid = $Process.Id
+}
+elseif ($ListenerPid -ne $Process.Id) {
+    Write-Info "Listener PID $ListenerPid (venv launcher PID $($Process.Id))."
 }
 try {
     $ListenerPid | Set-Content $PidFile -ErrorAction Stop
@@ -165,7 +169,7 @@ catch {
 Write-Info "Open $Url"
 Write-Info "Data: $DataRoot"
 Write-Info "Maps: $MapRoot"
-Write-Info "Logs: $LogFile"
+Write-Info "Logs: $LogFile / $BackendErrLog"
 if (-not $NoBrowser) {
     Start-Process $Url
 }
