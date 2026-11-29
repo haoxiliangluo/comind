@@ -148,6 +148,21 @@ else {
     Write-Info 'no frontend input changes; build not needed'
 }
 
+# index.html is a tracked build artifact. Fold the rebuilt copy into the merge
+# commit, otherwise the working tree stays dirty and the clean-tree guard above
+# would block the next sync.
+if (& git status --porcelain -- index.html) {
+    & git add -- index.html
+    & git rev-parse --verify --quiet 'HEAD^2' | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        & git commit --amend --no-edit | Out-Null
+        Write-Info 'index.html (build artifact) folded into the merge commit'
+    }
+    else {
+        Write-Warn 'index.html changed but HEAD is not a merge commit; commit it manually'
+    }
+}
+
 if ($SkipTests) {
     Write-Warn 'tests skipped (-SkipTests)'
 }
