@@ -2767,29 +2767,42 @@
     }, 0);
   }
   function installNodeContextMenu(mindMap) {
-    // 三道保险（simple-mind-map 在 contextmenu 时会清空 activeNodeList，不能只靠选中状态）：
-    //   1) node_mousedown 给的 MindMapNode 实例（右键按下必经，最可靠）
-    //   2) 从事件目标 DOM 反查（group.node 匹配）
-    //   3) 实在不行用当前选中列表
+    // 双通道触发：simple-mind-map 事件 + 原生 document 捕获。
+    // 任一有效即可——不把可用性堵在框架事件系统上。
     let lastRightNode = null;
+    let lastAt = 0;
+    const activeOf = () => (mindMap.renderer && mindMap.renderer.activeNodeList) || [];
     mindMap.on("node_mousedown", (node, e) => {
       if (e && (e.which === 3 || e.button === 2)) lastRightNode = node;
     });
-    mindMap.on("contextmenu", (e) => {
-      const active = (mindMap.renderer && mindMap.renderer.activeNodeList) || [];
-      const node = nodeFromDom(e.target) || lastRightNode || active[0] || null;
+    function openMenu(e) {
+      const now = Date.now();
+      if (now - lastAt < 60) return;   // 同一右键可能两路都触发，去重
+      const node = nodeFromDom(e.target) || lastRightNode || activeOf()[0] || null;
       if (!node) {
-        // 空白处右键：保留画布自带行为；但节点上定位失败不要静默
         if (e.target && e.target.closest && e.target.closest(".smm-node")) {
-          console.warn("[comind] 右键菜单未能定位节点，请把这条日志反馈给开发者");
+          console.warn("[comind] 右键在节点上但未能定位节点实例");
         }
         return;
       }
       const refs = nodeRefs(node);
-      if (!refs.uid) return;
-      e.preventDefault && e.preventDefault();
+      if (!refs.uid) {
+        console.warn("[comind] 节点缺少 uid，无法生成引用");
+        return;
+      }
+      lastAt = now;
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
       showNodeMenu(e.clientX, e.clientY, refs);
-    });
+    }
+    // 通道 1：simple-mind-map 的 contextmenu 事件
+    mindMap.on("contextmenu", openMenu);
+    // 通道 2：原生捕获——只要右键落在 .smm-node 上就一定走到
+    document.addEventListener("contextmenu", (e) => {
+      const el = e.target && e.target.closest ? e.target.closest(".smm-node") : null;
+      if (!el) return;          // 空白处：保留画布自带行为
+      openMenu(e);
+    }, true);
   }
 
   function init(mindMap) {
