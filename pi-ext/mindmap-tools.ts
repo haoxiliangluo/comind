@@ -93,7 +93,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "列出某张脑图上的 AI 助理（root + 各分支）：handle 短码、branch_uid、分支名、是否正在回复。" +
       "handle 是给人用的短标识（如 @ns0e0）——用户说“@ns0e0 那个助理”时直接拿它调其它工具。" +
-      "ask_agent 的 branch_uid / handle 从这里取。可跨脑图查（只读）。",,
+      "ask_agent 的 branch_uid / handle 从这里取。可跨脑图查（只读）。",
     parameters: Type.Object({
       map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图" })),
     }),
