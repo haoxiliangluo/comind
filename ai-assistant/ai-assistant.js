@@ -47,6 +47,10 @@
       agentHandleHint: "双击复制短码 {handle}（click 聚焦该分支节点）",
       agentHandleCopied: "已复制 {tag}（可用来快速引用这个 AI 助理）",
       agentHandlePending: "助理还没就绪，稍后再试",
+      menuCopyPath: "复制节点路径",
+      menuCopyRef: "复制节点引用（含 uid）",
+      menuCopyAgentRef: "复制节点 + 助理引用（含 @短码）",
+      menuCopied: "已复制：{text}",
       statsTooltip: "当前分支会话：输入（缓存未命中）/ 输出 / 缓存读 · 总计=三者相加（同 DeepSeek 后台的 token 总量）· 费用 · 上下文窗口占用",
       statsTotal: "总计",
       statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
@@ -144,6 +148,10 @@
       agentHandleHint: "Double-click to copy {handle} (single click focuses the branch node)",
       agentHandleCopied: "Copied {tag} — use it to reference this AI assistant",
       agentHandlePending: "Assistant not ready yet, try again in a moment",
+      menuCopyPath: "Copy node path",
+      menuCopyRef: "Copy node reference (with uid)",
+      menuCopyAgentRef: "Copy node + assistant reference (with @handle)",
+      menuCopied: "Copied: {text}",
       statsTooltip: "This branch: input (cache miss) / output / cache read · total = their sum (same as the token total on the DeepSeek dashboard) · cost · context window usage",
       statsTotal: "total",
       statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
@@ -2656,12 +2664,119 @@
     if (wasOpen) togglePanel();
   }
 
+  /* ── 节点右键：复制路径 / 引用 / 助理短码 ──
+   * 目的：把“脑图里哪个位置”变成一句可直接粘贴的话。
+   * 三种粒度：人类可读路径 → 带 uid（agent 可直接 get_subtree）→ 带 @handle（连助理一起指到）。
+   */
+  function nodeFromDom(target) {
+    const root = _mindMap && _mindMap.renderer && _mindMap.renderer.root;
+    if (!root || !target) return null;
+    const hit = (n) => {
+      if (!n) return null;
+      const el = n.group && n.group.node;
+      if (el && (el === target || (el.contains && el.contains(target)))) return n;
+      const kids = n.children || [];
+      for (let i = 0; i < kids.length; i++) {
+        const r = hit(kids[i]);
+        if (r) return r;
+      }
+      return null;
+    };
+    return hit(root);
+  }
+  function dataPathToUid(root, uid, acc) {
+    if (!root || !uid) return null;
+    const d = root.data || (root.nodeData && root.nodeData.data) || {};
+    const here = acc.concat([stripHtml(d.text || "") || "(空)"]);
+    if (d.uid === uid) return here;
+    const kids = root.children || [];
+    for (let i = 0; i < kids.length; i++) {
+      const r = dataPathToUid(kids[i], uid, here);
+      if (r) return r;
+    }
+    return null;
+  }
+  function nodeRefs(node) {
+    const d = (node && node.nodeData && node.nodeData.data) || {};
+    const uid = d.uid || "";
+    const tree = _mindMap.renderer.renderTree;
+    const path = dataPathToUid(tree, uid, []) || [stripHtml(d.text || "")];
+    const pathText = path.join(" > ");
+    const ag = _agents.find((a) => (a.branch_uid || "") === uid);
+    const handle = ag && ag.handle ? "@" + ag.handle : "";
+    return {
+      uid: uid,
+      pathText: pathText,
+      withUid: uid ? pathText + " #" + uid : pathText,
+      withAgent: handle ? (uid ? pathText + " #" + uid + " " + handle : pathText + " " + handle) : "",
+      handle: handle,
+    };
+  }
+  let _nodeMenuEl = null;
+  function closeNodeMenu() {
+    if (_nodeMenuEl) { _nodeMenuEl.remove(); _nodeMenuEl = null; }
+    document.removeEventListener("click", closeNodeMenu, true);
+    document.removeEventListener("keydown", onNodeMenuKey, true);
+  }
+  function onNodeMenuKey(e) { if (e.key === "Escape") closeNodeMenu(); }
+  function copyText(text, okMsg) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast(okMsg)).catch(() => toast(text));
+    } else {
+      toast(text);
+    }
+  }
+  function showNodeMenu(x, y, refs) {
+    closeNodeMenu();
+    const el = document.createElement("div");
+    el.className = "ai-node-menu";
+    const items = [
+      { label: t("menuCopyPath"), text: refs.pathText },
+      { label: t("menuCopyRef"), text: refs.withUid },
+    ];
+    if (refs.withAgent) items.push({ label: t("menuCopyAgentRef"), text: refs.withAgent });
+    items.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "ai-node-menu-item";
+      row.textContent = it.label;
+      row.title = it.text;
+      row.addEventListener("click", () => {
+        closeNodeMenu();
+        copyText(it.text, t("menuCopied", { text: it.text }));
+      });
+      el.appendChild(row);
+    });
+    document.body.appendChild(el);
+    const r = el.getBoundingClientRect();
+    el.style.left = Math.min(x, window.innerWidth - r.width - 8) + "px";
+    el.style.top = Math.min(y, window.innerHeight - r.height - 8) + "px";
+    _nodeMenuEl = el;
+    setTimeout(() => {
+      document.addEventListener("click", closeNodeMenu, true);
+      document.addEventListener("keydown", onNodeMenuKey, true);
+    }, 0);
+  }
+  function installNodeContextMenu(mindMap) {
+    // simple-mind-map 在 contextmenu 时会清空 activeNodeList，
+    // 所以只能从事件目标向上找节点，不能依赖选中状态。
+    mindMap.on("contextmenu", (e) => {
+      const node = nodeFromDom(e.target);
+      if (!node) return;          // 空白处右键：保留画布自带行为
+      const refs = nodeRefs(node);
+      if (!refs.uid) return;
+      e.preventDefault && e.preventDefault();
+      showNodeMenu(e.clientX, e.clientY, refs);
+    });
+  }
+
   function init(mindMap) {
     _mindMap = mindMap;
     installShortcutGuard(mindMap);
     installReservedPadding(mindMap);
     installCenterWithPanel(mindMap);
     installEscBackToCanvas(mindMap);
+    installNodeContextMenu(mindMap);
     if (document.getElementById("ai-fab")) return;
     createDOM();
     // 暴露给顶栏 AI 按钮（ToolbarNodeBtnList.vue aiAssist）
