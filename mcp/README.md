@@ -287,3 +287,34 @@ PI_CODING_AGENT_DIR=~/.comind/pi-agent pi mcp list   # 应显示 codex: connecte
 
 > 注意 Codex 订阅额度：用尽时 `ask_codex` 会返回明确错误（含 `raw_output`），
 > 不会让助理在雾里猜。也可以 `codex login` 换 API key 模式。
+
+---
+
+# agy（Antigravity）桥接
+
+与 Codex 桥对称：`mcp/agy_bridge.py`，工具 `ask_agy` / `agy_status`。
+
+```bash
+# 注册（已写入 ~/.comind/pi-agent/mcp.json）
+pi mcp add agy -- python3 /home/movexbot/CoMind/mcp/agy_bridge.py
+```
+
+## agy 的三个坑（实测记录）
+
+1. **PATH 里没有 agy**：安装位置是 `~/.local/bin/agy`，`which agy` 默认找不到。
+   桥接里会自动回退到这个路径；也可 `AGY_BIN=/path/to/agy` 指定。
+2. **出错时 exit code 仍是 0**：不能靠返回码判断成败，必须读 `--output-format json` 的
+   `status` / `error` 字段。
+3. **`--print-timeout 60` 会被当子命令**：agy 要带单位（默认 `0s` = 等完成）。
+   桥接直接不传这个参数，超时交给 subprocess 控制。
+
+## 双向现状
+
+```
+CoMind 助理 ──ask_agy──→  agy（能用 agy 自己的 MCP，含 comind）
+            ──ask_codex→  codex
+agy        ──MCP(comind)──→  脑图工具 + ask_agent → 反过来派活给脑图助理
+codex      ──MCP(comind)──→  同上
+```
+
+`agy mcp list` 显示 `comind stdio enabled`，说明 agy→脑图 这条早就通了（@tv5a3 配的）。
