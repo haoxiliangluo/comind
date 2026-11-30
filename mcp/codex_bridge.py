@@ -34,11 +34,16 @@ DEFAULT_TIMEOUT = float(os.environ.get("CODEX_BRIDGE_TIMEOUT", "900"))
 FORCED_MODEL = os.environ.get("CODEX_BRIDGE_MODEL") or ""
 
 ERROR_HINTS = {
-    "usage limit": "Codex 订阅额度已用尽（等到额度刷新，或在 codex 里换 API key 模式）",
+    "you've hit your usage limit": "Codex 订阅额度已用尽（等额度刷新，或在 codex 里换 API key 模式）",
+    "usage limit": "Codex 订阅额度已用尽（等额度刷新，或在 codex 里换 API key 模式）",
     "not logged in": "codex 未登录：在终端跑 `codex login`",
     "command not found": "找不到 codex 可执行文件：确认 PATH 或设置 CODEX_BIN",
-    "sandbox": "Codex 的 Linux sandbox（bubblewrap）不可用：可加 --dangerously-bypass-approvals-and-sandbox 或修复 user namespaces",
+    "model_not_found": "配置的模型不可用：检查 ~/.codex/config.toml 的 model（当前账号可能不支持该模型）",
+    "unsupported model": "配置的模型不可用：检查 ~/.codex/config.toml 的 model",
 }
+
+# 这些只是警告，不影响结果，不能当错误（否则 bubblewrap 警告会把正常回执标成失败）
+WARNING_PATTERNS = ("codex's linux sandbox uses bubblewrap", "needs access to create user namespaces")
 
 
 def _fail(msg: str, **extra) -> str:
@@ -63,12 +68,17 @@ def _strip_banner(text: str) -> str:
 
 
 def _detect_error(text: str) -> str | None:
+    """只认真正的失败；沙箱/命名空间这类只是警告，不影响回执。"""
     low = text.lower()
+    warns = list(WARNING_PATTERNS)
     for needle, hint in ERROR_HINTS.items():
         if needle in low:
             return hint
-    if "error:" in low and "usage limit" in low:
-        return "codex 报错（见 raw_output）"
+    # ERROR: 开头的行才算硬错（排除已识别的警告行）
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("ERROR:") and not any(w in s.lower() for w in warns):
+            return "codex 报错（见 raw_output）"
     return None
 
 
