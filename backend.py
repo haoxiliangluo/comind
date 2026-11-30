@@ -580,6 +580,24 @@ def api_agent_task(body: AgentTaskBody):
         caller_skey=caller_skey,
     )
 
+@app.get("/api/agent/resolve")
+def api_agent_resolve(map_key: str = Query(...), handle: str = "", branch: str = ""):
+    """把助理短码（@xxxxx）或 branch_uid 解回具体 agent（含节点路径）。"""
+    _check_map_key(map_key)
+    result = chat_manager.resolve_agent(map_key, handle, branch)
+    if "error" in result:
+        raise HTTPException(404, result["error"])
+    return result
+
+@app.get("/api/agent/history")
+def api_agent_history(map_key: str = Query(...), handle: str = "", branch: str = "", limit: int = 30):
+    """读某个助理（按短码/branch_uid）的聊天记录——回答问题“它到底聊了什么”。"""
+    _check_map_key(map_key)
+    result = chat_manager.agent_history(map_key, handle, branch, limit)
+    if "error" in result:
+        raise HTTPException(404, result["error"])
+    return result
+
 @app.get("/api/chat/{map_key}/events")
 def api_chat_events(map_key: str, branch: str = ""):
     _check_map_key(map_key)

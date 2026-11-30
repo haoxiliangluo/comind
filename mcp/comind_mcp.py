@@ -171,9 +171,20 @@ def tool_ask_agent(args: dict) -> str:
     except (TypeError, ValueError):
         wait = 300.0
     wait = max(30.0, min(wait, 1800.0))
+    branch = (args.get("branch_uid") or "").strip()
+    handle = (args.get("handle") or "").strip().lstrip("@")
+    if handle and not branch:
+        resolved = _http("GET", "/api/agent/resolve" + _q(map_key=mk, handle=handle))
+        try:
+            data = json.loads(resolved)
+        except Exception:
+            return resolved
+        if isinstance(data, dict) and data.get("error"):
+            return resolved
+        branch = str((data or {}).get("branch_uid") or "")
     body = {
         "map_key": mk,
-        "branch_uid": (args.get("branch_uid") or "").strip(),
+        "branch_uid": branch,
         "timeout": wait,
         "brief": {
             "goal": goal,
@@ -193,6 +204,23 @@ def tool_ask_agent(args: dict) -> str:
     if isinstance(obj, dict) and obj.get("ok") and obj.get("receipt_valid") is False:
         obj["_hint"] = "目标助理没按约定输出 JSON 回执，receipt 是后端兜底的——请核对 reply 再决定下一步"
     return json.dumps(obj, ensure_ascii=False)
+
+
+def tool_agent_history(args: dict) -> str:
+    """读某个助理的聊天记录（按 handle 短码或 branch_uid）。"""
+    mk = _need(args, "map_key")
+    if not mk:
+        return json.dumps({"error": "需要 map_key"}, ensure_ascii=False)
+    return _http(
+        "GET",
+        "/api/agent/history"
+        + _q(
+            map_key=mk,
+            handle=(args.get("handle") or "").strip(),
+            branch=(args.get("branch_uid") or "").strip(),
+            limit=args.get("limit") or 30,
+        ),
+    )
 
 
 # ─── 工具清单（MCP 标准 JSON Schema）──────────────────────────────────────────
@@ -274,6 +302,24 @@ def _tools() -> list[dict]:
             },
         },
         {
+            "name": "get_agent_history",
+            "description": (
+                "读某个 AI 助理的聊天记录（按 handle 或 branch_uid），返回它的节点路径 + 最近若干条消息。"
+                "想知道「那个助理到底聊了什么」时用它，不要索取对方的完整上下文。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "map_key": {"type": "string", "description": "脑图文件名"},
+                    "handle": {"type": "string", "description": "助理短码（如 @ns0e0）"},
+                    "branch_uid": {"type": "string", "description": "或直接给 branch_uid"},
+                    "limit": {"type": "integer", "description": "返回最近多少条，默认 30，上限 200"},
+                },
+                "required": ["map_key"],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "ask_agent",
             "description": (
                 "把任务交给脑图里的 AI 助理执行（同步等待，助理可以调研、思考并**直接改图**），"
@@ -289,7 +335,8 @@ def _tools() -> list[dict]:
                     "map_key": {"type": "string", "description": "脑图文件名"},
                     "goal": {"type": "string", "description": "要达成什么（一句话）"},
                     "ask": {"type": "string", "description": "要助理具体做什么：判断 / 改图 / 调研"},
-                    "branch_uid": {"type": "string", "description": "交给哪个节点助理（来自 list_agents）；省略=root"},
+                    "handle": {"type": "string", "description": "助理短码（如 @ns0e0，来自 list_agents / 双击分支标签复制）"},
+                    "branch_uid": {"type": "string", "description": "或直接给 branch_uid（与 handle 二选一）；省略=root"},
                     "tried": {"type": "string", "description": "已试过什么、各自结果"},
                     "blocker": {"type": "string", "description": "具体卡在哪：报错原文 / 现象 / 复现步骤"},
                     "evidence": {"type": "string", "description": "证据：文件:行、节点 uid、命令、日志片段"},
@@ -310,6 +357,7 @@ HANDLERS = {
     "get_subtree": tool_get_subtree,
     "get_background": tool_get_background,
     "list_agents": tool_list_agents,
+    "get_agent_history": tool_agent_history,
     "ask_agent": tool_ask_agent,
 }
 

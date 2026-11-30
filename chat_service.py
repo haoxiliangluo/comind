@@ -7,6 +7,7 @@ tools (get_mindmap, get_mindmap_diff, update_mindmap).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -699,6 +700,25 @@ def usage_from_session_file(path: str) -> dict:
     except OSError:
         pass
     return {"tokens": tok, "cost": cost}
+
+
+def agent_handle(map_key: str, branch_uid: str) -> str:
+    """给每个节点 AI 助理一个稳定短码（handle），供人引用和工具定位。
+
+    branch_uid 是 UUID，人要念/要打都太重（“找到 ros 图里 xx 字段下的那个分支助理”）。
+    handle 由 (map_key, branch_uid) 哈希得出，同一个分支永远一样，不随顺序/改名变。
+    root 助理固定为 "root"。
+    """
+    if not branch_uid:
+        return "root"
+    digest = hashlib.sha1(f"{map_key}::{branch_uid}".encode("utf-8")).digest()
+    n = int.from_bytes(digest[:8], "big")
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    for _ in range(5):
+        out = alphabet[n % 36] + out
+        n //= 36
+    return out
 
 
 class ChatSession:
@@ -1560,6 +1580,7 @@ class ChatSessionManager:
         root_sess = self._sessions.get(root_sf) if root_sf else None
         agents[""] = {
             "branch_uid": "",
+            "handle": "root",
             "deleted": False,
             "label": "",
             "display_label": "",
@@ -1576,6 +1597,7 @@ class ChatSessionManager:
             full = _branch_label(map_key, b, self._map_state.get(map_key), self._lang_pref.get(skey, "zh"))
             agents[b] = {
                 "branch_uid": b,
+                "handle": agent_handle(map_key, b),
                 "deleted": _branch_deleted(map_key, b, self._map_state.get(map_key)),
                 "label": full,
                 "display_label": _display_label(full),
@@ -1584,6 +1606,70 @@ class ChatSessionManager:
                 "streaming": sess is not None and sess._in_turn,
             }
         return sorted(agents.values(), key=lambda a: (a["branch_uid"] != "", a["label"]))
+
+    def resolve_agent(self, map_key: str, handle: str = "", branch_uid: str = "") -> dict:
+        """把短码（或 branch_uid）解回一个 agent（含节点路径与聊天记录摘要）。
+
+    用途：人说“@ns0e0 那个助理”、外部 AI 传 handle 时，能一键定位到具体分支。
+        """
+        want = (handle or "").strip().lstrip("@")
+        target = (branch_uid or "").strip()
+        if not target and want:
+            if want == "root":
+                target = ""
+            else:
+                for ag in self.list_agents(map_key):
+                    if ag.get("handle") == want:
+                        target = ag.get("branch_uid") or ""
+                        break
+                else:
+                    return {"error": f"找不到 handle @{want}（先用 list_agents 看当前有哪些助理）"}
+        for ag in self.list_agents(map_key):
+            if (ag.get("branch_uid") or "") == target:
+                out = dict(ag)
+                out["map_key"] = map_key
+                if target:
+                    root = disk_root(map_key)
+                    path = _find_path(root, target) if isinstance(root, dict) else None
+                    out["node_path"] = " > ".join(path or [])
+                else:
+                    out["node_path"] = "(整张图)"
+                return out
+        return {"error": f"该图中没有 branch_uid={target or '(root)'} 的助理"}
+
+    def agent_history(self, map_key: str, handle: str = "", branch_uid: str = "",
+                       limit: int = 30) -> dict:
+        """读某个助理（按 handle/branch_uid）的聊天记录，供快速“看它聊了什么”。"""
+        agent = self.resolve_agent(map_key, handle, branch_uid)
+        if "error" in agent:
+            return agent
+        sf = agent.get("session_file") or ""
+        if not sf or not Path(sf).is_file():
+            return {**agent, "messages": [], "note": "该助理还没有聊天记录"}
+        msgs = []
+        try:
+            for line in Path(sf).read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                m = ev.get("message")
+                if not isinstance(m, dict):
+                    continue
+                c = m.get("content")
+                if isinstance(c, str):
+                    text = c
+                elif isinstance(c, list):
+                    text = "".join(x.get("text", "") for x in c if isinstance(x, dict))
+                else:
+                    text = ""
+                if not text.strip():
+                    continue
+                msgs.append({"role": m.get("role") or ev.get("type") or "?", "text": text.strip()})
+        except OSError as exc:
+            return {"error": f"读会话文件失败：{exc}"}
+        total = len(msgs)
+        return {**agent, "total_messages": total, "messages": msgs[-max(1, min(int(limit or 30), 200)):]}
 
     def switch_session(self, map_key: str, session_file: str, branch_uid: str = "") -> bool:
         """Switch to a different session file for a (map, branch).

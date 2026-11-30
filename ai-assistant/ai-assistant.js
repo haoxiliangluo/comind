@@ -44,6 +44,9 @@
       thinkingLockHint: "锁定后所有新建脑图默认使用当前等级",
       thinkingLocked: "🔒 已锁定 {level}：新建脑图默认用该等级",
       thinkingUnlocked: "🔓 已解锁思考等级",
+      agentHandleHint: "双击复制短码 {handle}（click 聚焦该分支节点）",
+      agentHandleCopied: "已复制 {tag}（可用来快速引用这个 AI 助理）",
+      agentHandlePending: "助理还没就绪，稍后再试",
       statsTooltip: "当前分支会话：输入（缓存未命中）/ 输出 / 缓存读 · 总计=三者相加（同 DeepSeek 后台的 token 总量）· 费用 · 上下文窗口占用",
       statsTotal: "总计",
       statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
@@ -138,6 +141,9 @@
       thinkingLockHint: "Locked: new mind maps default to the current level",
       thinkingLocked: "🔒 Locked at {level}: new maps default to it",
       thinkingUnlocked: "🔓 Thinking level unlocked",
+      agentHandleHint: "Double-click to copy {handle} (single click focuses the branch node)",
+      agentHandleCopied: "Copied {tag} — use it to reference this AI assistant",
+      agentHandlePending: "Assistant not ready yet, try again in a moment",
       statsTooltip: "This branch: input (cache miss) / output / cache read · total = their sum (same as the token total on the DeepSeek dashboard) · cost · context window usage",
       statsTotal: "total",
       statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
@@ -613,6 +619,8 @@
     document.getElementById("ai-thinking-lock").addEventListener("click", onThinkingLockClick);
     // 点击左上角分支标签 → 脑图聚焦到该分支根节点
     document.getElementById("ai-agent-label").addEventListener("click", focusBranchNode);
+    // 双击（不聚焦节点，只复制短码）：习惯单命聚焦、双击复制互不干扰
+    document.getElementById("ai-agent-label").addEventListener("dblclick", copyAgentHandle);
 
     const input = document.getElementById("ai-input");
     input.addEventListener("keydown", onInputKeydown);
@@ -1270,15 +1278,40 @@
   }
 
   /* ── Agent 列表（多 agent 并行）── */
+  function currentAgent() {
+    return _agents.find((a) => (a.branch_uid || "") === _currentBranch) || null;
+  }
+  function currentAgentHandle() {
+    const ag = currentAgent();
+    if (ag && ag.handle) return ag.handle;
+    if (!_currentBranch) return "root";
+    return "";   // 刚建/刚切、agents 还没刷新回来
+  }
   function loadAgentLabel() {
     const el = document.getElementById("ai-agent-label");
     if (!el) return;
-    const ag = _agents.find((a) => (a.branch_uid || "") === _currentBranch);
+    const ag = currentAgent();
     let display = (ag && (ag.display_label || ag.label)) ? (ag.display_label || ag.label)
       : (_pendingBranchLabel ? _pendingBranchLabel.slice(0, 5) : t("rootAgent"));
     if (ag && ag.deleted) display = t("deleted");
-    el.textContent = display;
+    // 带上短码：面板窄，标签本身只显示 4 字 + @handle，完整名字进 title
+    const handle = currentAgentHandle();
+    el.textContent = handle ? display + " @" + handle : display;
+    el.title = t("agentHandleHint", { handle: handle ? "@" + handle : "—" });
     el.classList.toggle("is-branch", !!_currentBranch);
+  }
+  /* 双击分支标签：复制该助理短码，聊天/给外部 AI 时可以直接引用 */
+  function copyAgentHandle(e) {
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    const handle = currentAgentHandle();
+    if (!handle) { toast(t("agentHandlePending")); return; }
+    const tag = "@" + handle;
+    const done = () => toast(t("agentHandleCopied", { tag: tag }));
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(tag).then(done).catch(() => toast(tag));
+    } else {
+      toast(tag);
+    }
   }
   /* 当前分支的活跃 session 收敛进前端状态。
      `_currentSessionFile` 为空时（刚新建会话 / 刚切分支）用后端已落定的活跃 session 回填，

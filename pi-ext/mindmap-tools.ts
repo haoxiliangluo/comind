@@ -91,7 +91,9 @@ export default function (pi: ExtensionAPI) {
     name: "list_agents",
     label: "List Agents",
     description:
-      "列出某张脑图上的 AI 助理（root + 各分支）：branch_uid、分支名、是否正在回复。ask_agent 的 branch_uid 从这里取。可跨脑图查（只读）。",
+      "列出某张脑图上的 AI 助理（root + 各分支）：handle 短码、branch_uid、分支名、是否正在回复。" +
+      "handle 是给人用的短标识（如 @ns0e0）——用户说“@ns0e0 那个助理”时直接拿它调其它工具。" +
+      "ask_agent 的 branch_uid / handle 从这里取。可跨脑图查（只读）。",,
     parameters: Type.Object({
       map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图" })),
     }),
@@ -118,6 +120,9 @@ export default function (pi: ExtensionAPI) {
       branch_uid: Type.Optional(Type.String({
         description: "目标助理的 branch_uid（来自 list_agents；省略或空串 = 该图 root 助理）",
       })),
+      handle: Type.Optional(Type.String({
+        description: "目标助理短码（如 @ns0e0，来自 list_agents / 用户双击分支标签复制），与 branch_uid 二选一",
+      })),
       tried: Type.Optional(Type.String({ description: "你已经试过什么、各自结果如何" })),
       blocker: Type.Optional(Type.String({ description: "具体卡在哪：报错原文 / 不一致的现象 / 复现步骤" })),
       evidence: Type.Optional(Type.String({ description: "证据：文件:行、节点 uid、命令、日志片段" })),
@@ -130,6 +135,7 @@ export default function (pi: ExtensionAPI) {
         goal: string;
         ask: string;
         branch_uid?: string;
+        handle?: string;
         tried?: string;
         blocker?: string;
         evidence?: string;
@@ -139,9 +145,26 @@ export default function (pi: ExtensionAPI) {
     ) {
       const target = String(params.map_key || MAP_KEY).trim();
       const wait = Math.min(Math.max(Number(params.timeout) || 300, 30), 1800);
+      // 短码 → branch_uid：用户说“@ns0e0 那个助理”时不用背 UUID
+      let branch = String(params.branch_uid || "").trim();
+      const handle = String(params.handle || "").trim().replace(/^@/, "");
+      if (handle && !branch) {
+        const rr = await apiFetch(
+          `/api/agent/resolve?map_key=${encodeURIComponent(target)}&handle=${encodeURIComponent(handle)}`,
+        );
+        try {
+          const parsed = JSON.parse(rr);
+          if (parsed && parsed.error) {
+            return { content: [{ type: "text" as const, text: rr }], details: {} };
+          }
+          branch = String(parsed.branch_uid || "");
+        } catch (_) {
+          return { content: [{ type: "text" as const, text: rr }], details: {} };
+        }
+      }
       const body = {
         map_key: target,
-        branch_uid: String(params.branch_uid || "").trim(),
+        branch_uid: branch,
         timeout: wait,
         brief: {
           goal: params.goal || "",
@@ -245,6 +268,32 @@ export default function (pi: ExtensionAPI) {
     }
     return { collabUid: collab.uid, sections };
   }
+
+  // Tool: get_agent_history — 用短码快速看某个助理到底聊了什么
+  pi.registerTool({
+    name: "get_agent_history",
+    label: "Get Agent History",
+    description:
+      "读某个 AI 助理的聊天记录（按 handle 短码或 branch_uid），返回其节点路径 + 最近若干条消息。" +
+      "用户说“@ns0e0 那个助理在聊什么”时用它，不要让对方读完整会话文件。" +
+      "可跨脑图（传 map_key）。",
+    parameters: Type.Object({
+      handle: Type.Optional(Type.String({ description: "助理短码（如 @ns0e0 / ns0e0，来自 list_agents 或双击分支标签复制）" })),
+      branch_uid: Type.Optional(Type.String({ description: "或用 branch_uid 指定（与 handle 二选一）" })),
+      map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图" })),
+      limit: Type.Optional(Type.Number({ description: "返回最近多少条消息，默认 30，上限 200" })),
+    }),
+    async execute(_toolCallId: string, params: { handle?: string; branch_uid?: string; map_key?: string; limit?: number }) {
+      const target = String(params.map_key || MAP_KEY).trim();
+      const q =
+        `map_key=${encodeURIComponent(target)}` +
+        `&handle=${encodeURIComponent(String(params.handle || "").trim())}` +
+        `&branch=${encodeURIComponent(String(params.branch_uid || "").trim())}` +
+        `&limit=${Number(params.limit) || 30}`;
+      const raw = await apiFetch(`/api/agent/history?${q}`);
+      return { content: [{ type: "text" as const, text: truncate(raw, 14000) }], details: {} };
+    },
+  });
 
   // Tool: open_collab — 在目标节点下建（或复用）协作台四栏模板
   pi.registerTool({
