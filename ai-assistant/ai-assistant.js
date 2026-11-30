@@ -2669,25 +2669,34 @@
    * 三种粒度：人类可读路径 → 带 uid（agent 可直接 get_subtree）→ 带 @handle（连助理一起指到）。
    */
   function nodeFromDom(target) {
-    const root = _mindMap && _mindMap.renderer && _mindMap.renderer.root;
+    const renderer = _mindMap && _mindMap.renderer;
+    const root = renderer && renderer.root;
     if (!root || !target) return null;
-    const hit = (n) => {
-      if (!n) return null;
+    // 节点 group 带 .smm-node class；先从事件目标向上拿到那个 g，再反查是哪个节点
+    let hitEl = target;
+    if (target.closest) hitEl = target.closest(".smm-node") || target;
+    let found = null;
+    let foundDepth = -1;
+    const walk = (n, depth) => {
+      if (!n) return;
       const el = n.group && n.group.node;
-      if (el && (el === target || (el.contains && el.contains(target)))) return n;
-      const kids = n.children || [];
-      for (let i = 0; i < kids.length; i++) {
-        const r = hit(kids[i]);
-        if (r) return r;
+      if (el && (el === hitEl || el === target || (el.contains && el.contains(target)))) {
+        // 取“最深”命中的节点：避免父级 group 包住子节点时误判
+        if (depth > foundDepth) { found = n; foundDepth = depth; }
       }
-      return null;
+      const kids = n.children || [];
+      for (let i = 0; i < kids.length; i++) walk(kids[i], depth + 1);
     };
-    return hit(root);
+    walk(root, 0);
+    return found;
   }
   function dataPathToUid(root, uid, acc) {
     if (!root || !uid) return null;
     const d = root.data || (root.nodeData && root.nodeData.data) || {};
-    const here = acc.concat([stripHtml(d.text || "") || "(空)"]);
+    const raw = stripHtml(d.text || "") || "(空)";
+    // 长文本节点（备注型/整段想法）会把路径撑爆——只截前 20 字，
+    // 精确定位靠后面的 #uid，路径只用来看“在哪”
+    const here = acc.concat([raw.length > 20 ? raw.slice(0, 20) + "…" : raw]);
     if (d.uid === uid) return here;
     const kids = root.children || [];
     for (let i = 0; i < kids.length; i++) {
@@ -2758,11 +2767,24 @@
     }, 0);
   }
   function installNodeContextMenu(mindMap) {
-    // simple-mind-map 在 contextmenu 时会清空 activeNodeList，
-    // 所以只能从事件目标向上找节点，不能依赖选中状态。
+    // 三道保险（simple-mind-map 在 contextmenu 时会清空 activeNodeList，不能只靠选中状态）：
+    //   1) node_mousedown 给的 MindMapNode 实例（右键按下必经，最可靠）
+    //   2) 从事件目标 DOM 反查（group.node 匹配）
+    //   3) 实在不行用当前选中列表
+    let lastRightNode = null;
+    mindMap.on("node_mousedown", (node, e) => {
+      if (e && (e.which === 3 || e.button === 2)) lastRightNode = node;
+    });
     mindMap.on("contextmenu", (e) => {
-      const node = nodeFromDom(e.target);
-      if (!node) return;          // 空白处右键：保留画布自带行为
+      const active = (mindMap.renderer && mindMap.renderer.activeNodeList) || [];
+      const node = nodeFromDom(e.target) || lastRightNode || active[0] || null;
+      if (!node) {
+        // 空白处右键：保留画布自带行为；但节点上定位失败不要静默
+        if (e.target && e.target.closest && e.target.closest(".smm-node")) {
+          console.warn("[comind] 右键菜单未能定位节点，请把这条日志反馈给开发者");
+        }
+        return;
+      }
       const refs = nodeRefs(node);
       if (!refs.uid) return;
       e.preventDefault && e.preventDefault();
