@@ -2800,16 +2800,25 @@
       if (!menu) return false;
       if (menu.querySelector(".comind-copy-item")) return true;   // 已注入过
       const anchor = menu.querySelector(".item") || null;
+      // Contextmenu.vue 用的是 <style scoped>：构建后所有规则都带 [data-v-xxxx] 属性选择器
+      // （如 .contextmenuContainer .item[data-v-06d71531]）。动态插入的元素没有这个属性 →
+      // 完全匹配不到样式（无 height/padding/flex）→ 天然对不齐。
+      // 这里把 menu 上的 data-v-* 属性复制到新元素上，直接继承原生样式（含 hover）。
+      const scopeAttrs = Array.from(menu.attributes).filter((a) => a.name.indexOf("data-v-") === 0);
+      const adopt = (el) => {
+        scopeAttrs.forEach((a) => el.setAttribute(a.name, a.value));
+        return el;
+      };
       const nodes = [];
       menuItems(refs).forEach((it) => {
-        const row = document.createElement("div");
+        const row = adopt(document.createElement("div"));
         row.className = "item comind-copy-item";
-        const name = document.createElement("span");
+        const name = adopt(document.createElement("span"));
         name.className = "name";
         name.textContent = it.label;
         // .item 是 flex + space-between（name 左 / desc 右）：
         // 必须有空的 .desc 占位，否则文字会顶到右边、与下面的项对不齐
-        const desc = document.createElement("span");
+        const desc = adopt(document.createElement("span"));
         desc.className = "desc";
         desc.textContent = "";
         row.appendChild(name);
@@ -2822,7 +2831,7 @@
         });
         nodes.push(row);
       });
-      const line = document.createElement("div");
+      const line = adopt(document.createElement("div"));
       line.className = "splitLine comind-copy-item";
       // 插到最前：我们的三项 + 分隔线，再接原生项
       const frag = document.createDocumentFragment();
