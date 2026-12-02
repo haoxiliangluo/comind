@@ -120,6 +120,11 @@ fi
 PI_VER="$("$PI_PATH" --version 2>&1)" || die "$(L "pi 安装后无法运行（$PI_VER）。请检查 Node ≥ $NODE_MIN（当前 $("$NODE_DIR/bin/node" --version 2>/dev/null || node --version 2>/dev/null || echo '?')）。可用: bash install.sh 重跑（脚本会下载新 node 并重装 pi）" "pi installed but cannot run ($PI_VER). Check Node >= $NODE_MIN (current $("$NODE_DIR/bin/node" --version 2>/dev/null || node --version 2>/dev/null || echo '?')). Rerun: bash install.sh (will download new node and reinstall pi)")"
 say "$(L "AI 助理运行时就绪: pi" "AI assistant runtime ready: pi") $PI_VER（node: $("$NODE_DIR/bin/node" --version 2>/dev/null || node --version 2>/dev/null || echo '?')）"
 
+# ── 3b. pi 资源：skills + MCP 桥接（幂等，重复执行不重复注册）──
+if [ -f "$APP_DIR/scripts/install-pi-resources.sh" ]; then
+    bash "$APP_DIR/scripts/install-pi-resources.sh" "$APP_DIR" || warn "pi 资源安装失败（skills/MCP 桥接），不影响主服务"
+fi
+
 # ── 4. 安装 systemd 守护 ──
 SERVICE_TEMPLATE="$APP_DIR/comind.service"
 if [ "$(id -u)" = "0" ]; then

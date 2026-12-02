@@ -318,3 +318,32 @@ codex      ──MCP(comind)──→  同上
 ```
 
 `agy mcp list` 显示 `comind stdio enabled`，说明 agy→脑图 这条早就通了（@tv5a3 配的）。
+
+
+---
+
+# 分发与安装（重装 / 升级 / Windows 版）
+
+这些资源不再只存在于本机 `~/.comind/pi-agent/`，已经进仓库：
+
+```
+CoMind/
+├─ skills/socratic-tutor/SKILL.md       苏格拉底式教学（Jane Street 版，MIT）
+├─ mcp/comind_mcp.py                    给外部客户端用（只读 + 委派）
+├─ mcp/codex_bridge.py                  助理 → Codex
+├─ mcp/agy_bridge.py                    助理 → Antigravity
+└─ scripts/install-pi-resources.sh      把上面这些装进 pi 的 agent 目录（幂等）
+```
+
+`install.sh`（首装）和 `update.sh`（升级）都会在装完 pi 后自动调用它：
+
+```bash
+bash scripts/install-pi-resources.sh [APP_DIR]
+```
+
+它做两件事：
+1. 把 `skills/*` 复制进 `$PI_CODING_AGENT_DIR/skills/`（默认 `~/.comind/pi-agent`）
+2. 把 `codex` / `agy` 两个桥合并进 `mcp.json`（已有条目只补缺字段，不覆盖你改过的 timeout/env）
+
+> 注意：`comind_mcp.py` **不会**注册给 pi —— pi 侧已有原生脑图工具，再接一遍会出现两套。
+> 它只给 Codex / agy / Claude Desktop 这类外部客户端用。

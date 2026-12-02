@@ -100,6 +100,11 @@ else
     warn "$(L "未找到 systemd 服务，请手动安装服务文件后重启" "systemd service not found, install service file and restart manually")"
 fi
 
+# ── 5b. pi 资源：skills + MCP 桥接（升级后补齐新技能/新桥，幂等）──
+if [ -f "$APP_DIR/scripts/install-pi-resources.sh" ]; then
+    bash "$APP_DIR/scripts/install-pi-resources.sh" "$APP_DIR" || warn "pi 资源安装失败（skills/MCP 桥接），不影响主服务"
+fi
+
 # ── 6. 重启 systemd 服务 ──
 if [ -f /etc/systemd/system/comind.service ]; then
     systemctl restart comind
