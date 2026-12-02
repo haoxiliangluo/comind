@@ -2792,31 +2792,44 @@
       closeNodeMenu();
     }
 
-    // 把三项追加到 CoMind 原生的右键菜单里（样式沿用它的 .item）
+    // 把三项插到 CoMind 原生右键菜单**最前面**（带分隔线），样式沿用它的 .item
     function injectIntoNativeMenu(refs) {
       // 注意：.contextmenuContainer 是 position:fixed —— offsetParent 恒为 null，
       // 不能拿它判断可见性（踩过）。v-if 控制渲染，查到就算存在。
       const menu = document.querySelector(".contextmenuContainer");
       if (!menu) return false;
       if (menu.querySelector(".comind-copy-item")) return true;   // 已注入过
-      const line = document.createElement("div");
-      line.className = "splitLine";
-      menu.appendChild(line);
+      const anchor = menu.querySelector(".item") || null;
+      const nodes = [];
       menuItems(refs).forEach((it) => {
         const row = document.createElement("div");
         row.className = "item comind-copy-item";
         const name = document.createElement("span");
         name.className = "name";
         name.textContent = it.label;
+        // .item 是 flex + space-between（name 左 / desc 右）：
+        // 必须有空的 .desc 占位，否则文字会顶到右边、与下面的项对不齐
+        const desc = document.createElement("span");
+        desc.className = "desc";
+        desc.textContent = "";
         row.appendChild(name);
+        row.appendChild(desc);
         row.title = it.text;
         row.addEventListener("click", (ev) => {
           ev.stopPropagation();
           copyText(it.text, t("menuCopied", { text: it.text }));
           closeNativeMenu();
         });
-        menu.appendChild(row);
+        nodes.push(row);
       });
+      const line = document.createElement("div");
+      line.className = "splitLine comind-copy-item";
+      // 插到最前：我们的三项 + 分隔线，再接原生项
+      const frag = document.createDocumentFragment();
+      nodes.forEach((n) => frag.appendChild(n));
+      frag.appendChild(line);
+      if (anchor && anchor.parentNode === menu) menu.insertBefore(frag, anchor);
+      else menu.appendChild(frag);
       return true;
     }
 
