@@ -2767,41 +2767,82 @@
     }, 0);
   }
   function installNodeContextMenu(mindMap) {
-    // 双通道触发：simple-mind-map 事件 + 原生 document 捕获。
-    // 任一有效即可——不把可用性堵在框架事件系统上。
+    // 关键：**不阻止默认**——CoMind 自己的右键菜单（Vue Contextmenu.vue）靠
+    // simple-mind-map 的 node_contextmenu 事件弹出，一旦 preventDefault/stopPropagation
+    // 就会把它顶掉。这里改成「不接管、只在它弹出来后追加我们的三项」。
     let lastRightNode = null;
     let lastAt = 0;
     const activeOf = () => (mindMap.renderer && mindMap.renderer.activeNodeList) || [];
     mindMap.on("node_mousedown", (node, e) => {
       if (e && (e.which === 3 || e.button === 2)) lastRightNode = node;
     });
-    function openMenu(e) {
-      const now = Date.now();
-      if (now - lastAt < 60) return;   // 同一右键可能两路都触发，去重
-      const node = nodeFromDom(e.target) || lastRightNode || activeOf()[0] || null;
+
+    function menuItems(refs) {
+      const items = [
+        { label: t("menuCopyPath"), text: refs.pathText },
+        { label: t("menuCopyRef"), text: refs.withUid },
+      ];
+      if (refs.withAgent) items.push({ label: t("menuCopyAgentRef"), text: refs.withAgent });
+      return items;
+    }
+
+    function closeNativeMenu() {
+      // 原菜单靠这些总线事件 hide；发一个 draw_click 就能关掉
+      if (window.$bus && window.$bus.$emit) window.$bus.$emit("draw_click", {});
+      closeNodeMenu();
+    }
+
+    // 把三项追加到 CoMind 原生的右键菜单里（样式沿用它的 .item）
+    function injectIntoNativeMenu(refs) {
+      // 注意：.contextmenuContainer 是 position:fixed —— offsetParent 恒为 null，
+      // 不能拿它判断可见性（踩过）。v-if 控制渲染，查到就算存在。
+      const menu = document.querySelector(".contextmenuContainer");
+      if (!menu) return false;
+      if (menu.querySelector(".comind-copy-item")) return true;   // 已注入过
+      const line = document.createElement("div");
+      line.className = "splitLine";
+      menu.appendChild(line);
+      menuItems(refs).forEach((it) => {
+        const row = document.createElement("div");
+        row.className = "item comind-copy-item";
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = it.label;
+        row.appendChild(name);
+        row.title = it.text;
+        row.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          copyText(it.text, t("menuCopied", { text: it.text }));
+          closeNativeMenu();
+        });
+        menu.appendChild(row);
+      });
+      return true;
+    }
+
+    function resolveNode(e) {
+      return nodeFromDom(e.target) || lastRightNode || activeOf()[0] || null;
+    }
+
+    document.addEventListener("contextmenu", (e) => {
+      const el = e.target && e.target.closest ? e.target.closest(".smm-node") : null;
+      if (!el) return;               // 空白处：完全不插手
+      const node = resolveNode(e);
       if (!node) {
-        if (e.target && e.target.closest && e.target.closest(".smm-node")) {
-          console.warn("[comind] 右键在节点上但未能定位节点实例");
-        }
+        console.warn("[comind] 右键在节点上但未能定位节点实例");
         return;
       }
       const refs = nodeRefs(node);
-      if (!refs.uid) {
-        console.warn("[comind] 节点缺少 uid，无法生成引用");
-        return;
-      }
-      lastAt = now;
-      if (e.preventDefault) e.preventDefault();
-      if (e.stopPropagation) e.stopPropagation();
-      showNodeMenu(e.clientX, e.clientY, refs);
-    }
-    // 通道 1：simple-mind-map 的 contextmenu 事件
-    mindMap.on("contextmenu", openMenu);
-    // 通道 2：原生捕获——只要右键落在 .smm-node 上就一定走到
-    document.addEventListener("contextmenu", (e) => {
-      const el = e.target && e.target.closest ? e.target.closest(".smm-node") : null;
-      if (!el) return;          // 空白处：保留画布自带行为
-      openMenu(e);
+      if (!refs.uid) return;
+      // 等 Vue 把原菜单渲染出来再追加（同一帧太早）
+      setTimeout(() => {
+        if (injectIntoNativeMenu(refs)) return;
+        // 兵底：原菜单没出现（其他宿主/版本）才用自带菜单
+        const now = Date.now();
+        if (now - lastAt < 60) return;
+        lastAt = now;
+        showNodeMenu(e.clientX, e.clientY, refs);
+      }, 60);
     }, true);
   }
 
