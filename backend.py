@@ -3,7 +3,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-import json, math, os, sys, zipfile, datetime, threading, traceback
+import json, math, os, re, sys, zipfile, datetime, threading, traceback
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
@@ -232,17 +232,22 @@ def list_workspace_files():
     files = []
     if not os.path.isdir(WORKSPACE):
         return files
-    for fname in os.listdir(WORKSPACE):
-        fpath = os.path.join(WORKSPACE, fname)
-        if os.path.islink(fpath) and not os.path.exists(os.readlink(fpath)):
-            continue  # 断链
-        if fname.endswith(".smm.json") or fname.endswith(".xmind"):
-            stat = os.stat(fpath)
+    with os.scandir(WORKSPACE) as it:
+        for entry in it:
+            fname = entry.name
+            if not (fname.endswith(".smm.json") or fname.endswith(".xmind")):
+                continue
+            try:
+                stat = entry.stat(follow_symlinks=True)
+            except OSError:
+                continue  # 断链或遍历瞬间被删
             files.append({
                 "name": fname,
                 "ext": fname.rsplit(".", 1)[-1],
                 "size": stat.st_size,
-                "mtime": datetime.datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                "mtime": datetime.datetime.fromtimestamp(
+                    stat.st_mtime, tz=datetime.timezone.utc
+                ).isoformat(),
                 "_mtime": stat.st_mtime,
             })
     # 按修改时间倒序，越新越靠前
@@ -1029,15 +1034,38 @@ def _safe_js_json(val) -> str:
     )
 
 
+_INLINE_SCRIPT_RE = re.compile(r"<script[^>]*>.*?</script>", re.DOTALL)
+_INDEX_HTML_CACHE: dict[str, tuple[int, str]] = {}
+
+
+def _strip_inline_scripts(html: str) -> str:
+    def _keep_script(m):
+        tag = m.group(0)
+        if " src=" in tag[:tag.index(">")]:
+            return tag  # 保持外部脚本
+        return ""       # 去掉 inline 脚本
+    return _INLINE_SCRIPT_RE.sub(_keep_script, html)
+
+
+def _load_stripped_index_html(index_path: str) -> str:
+    mtime_ns = os.stat(index_path).st_mtime_ns
+    cached = _INDEX_HTML_CACHE.get(index_path)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    with open(index_path, "r", encoding="utf-8") as f:
+        stripped = _strip_inline_scripts(f.read())
+    _INDEX_HTML_CACHE[index_path] = (mtime_ns, stripped)
+    return stripped
+
+
 @app.get("/editor", response_class=HTMLResponse)
 def editor(name: str = Query("", description="文件名")):
     if not (name or "").strip():
         return RedirectResponse(url="/", status_code=302)
     name = _normalize_workspace_file_name(name)
-    # 读取原始 index.html 并注入文件名
+    # 读取原始 index.html（已按 mtime 缓存去 inline script 的骨架）并注入文件名
     index_path = _resource_path("index.html")
-    with open(index_path, "r", encoding="utf-8") as f:
-        html = f.read()
+    html = _load_stripped_index_html(index_path)
 
     inject = f"""<script>
 // ===== 后端接管模式 =====
@@ -1463,15 +1491,7 @@ window.onload = async () => {{
 }};
 </script>"""
 
-    # 去掉所有原始 inline script 标签（保留 src= 标签），注入接管脚本
-    # 用字符串操作：过滤掉不含 src= 的 <script> 块
-    import re as _re
-    def _keep_script(m):
-        tag = m.group(0)
-        if ' src=' in tag[:tag.index('>')]:
-            return tag  # 保持外部脚本
-        return ''      # 去掉 inline 脚本
-    html = _re.sub(r'<script[^>]*>.*?</script>', _keep_script, html, flags=_re.DOTALL)
+    # index.html 骨架在读取缓存时已剥离原始 inline script，这里直接注入业务脚本与样式
 
     # 注入脑图切换器 + AI 助理
     ai_js = os.path.join(BASE_DIR, "ai-assistant", "ai-assistant.js")

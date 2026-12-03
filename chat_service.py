@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import logging
@@ -2687,6 +2688,36 @@ def _node_summary(node: dict) -> dict:
     return {"uid": data.get("uid", ""), "text": _strip_html(data.get("text", ""))}
 
 
+def _snapshot_project(root: dict | None) -> dict:
+    """提取用于 diff 对比的轻量投影：仅保留 {uid: {text, note, parent}}，跳过 imgMap 等大负载。"""
+    if not isinstance(root, dict):
+        return {"_proj": True, "nodes": {}}
+    idx = _index_by_uid(root)
+    par = _index_with_parent(root)
+    nodes: dict[str, dict[str, str]] = {}
+    for uid, node in idx.items():
+        data = node.get("data", {}) if isinstance(node, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        nodes[uid] = {
+            "text": _strip_html(data.get("text", "")),
+            "note": _strip_html(data.get("note", "")),
+            "parent": par.get(uid, ""),
+        }
+    return {"_proj": True, "nodes": nodes}
+
+
+def _snapshot_nodes(snapshot: dict | None, branch_uid: str = "") -> dict[str, dict[str, str]]:
+    """兼容轻量投影快照与旧版原始树快照，返回 {uid: {text, note, parent}}。"""
+    if isinstance(snapshot, dict) and snapshot.get("_proj") and isinstance(snapshot.get("nodes"), dict):
+        return snapshot["nodes"]
+    old_root = _state_root(snapshot)
+    if branch_uid and isinstance(old_root, dict) and old_root.get("data", {}).get("uid") != branch_uid:
+        old_scope = _extract_branch_root(old_root, branch_uid)
+        old_root = old_scope if old_scope is not None else {"data": {}, "children": []}
+    return _snapshot_project(old_root if isinstance(old_root, dict) else None)["nodes"]
+
+
 def _ensure_map_state(manager: ChatSessionManager, key: str) -> None:
     """_map_state 为空时从磁盘文件加载 mindMapData（服务重启兜底）。
 
@@ -2705,8 +2736,9 @@ def _ensure_map_state(manager: ChatSessionManager, key: str) -> None:
                 manager._map_state[key] = md
                 # 清掉该脑图所有快照（root 键 key + 分支键 key::branch）：
                 # 磁盘兜底加载意味着状态可能整体变化，旧快照会误报 diff
-                for sk in [k for k in manager._map_snapshot if k == key or k.startswith(key + "::")]:
-                    manager._map_snapshot.pop(sk, None)
+                for sk in list(manager._map_snapshot):
+                    if sk == key or sk.startswith(key + "::"):
+                        manager._map_snapshot.pop(sk, None)
         except Exception:
             pass
 
@@ -2931,6 +2963,9 @@ def peek_subtree(map_key: str, uid: str, branch_uid: str = "") -> dict:
     }
 
 
+_READABLE_MAPS_CACHE: dict[str, tuple[int, int, int]] = {}
+
+
 def list_readable_maps() -> list[dict]:
     """列出可读的脑图文件：文件名 + 节点数（只读跨图时用来确认目标）。"""
     out = []
@@ -2942,8 +2977,15 @@ def list_readable_maps() -> list[dict]:
             st = fpath.stat()
         except OSError:
             continue
-        root = disk_root(fpath.name)
-        nodes = len(_index_by_uid(root)) if isinstance(root, dict) else 0
+        cache_key = str(fpath)
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = _READABLE_MAPS_CACHE.get(cache_key)
+        if cached is not None and cached[:2] == sig:
+            nodes = cached[2]
+        else:
+            root = disk_root(fpath.name)
+            nodes = len(_index_by_uid(root)) if isinstance(root, dict) else 0
+            _READABLE_MAPS_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, nodes)
         out.append({
             "map_key": fpath.name,
             "nodes": nodes,
@@ -2967,7 +3009,11 @@ def search_nodes(query: str, map_key: str = "", limit: int = 20) -> dict:
         limit = max(1, min(int(limit or 20), 100))
     except (TypeError, ValueError):
         limit = 20
-    maps = [map_key] if map_key else [m["map_key"] for m in list_readable_maps()]
+    if map_key:
+        maps = [map_key]
+    else:
+        base = Path(PROJECT_CWD)
+        maps = [p.name for p in sorted(base.glob("*.smm.json"))] if base.is_dir() else []
     hits = []
     scanned = 0
     for mk in maps:
@@ -3059,12 +3105,12 @@ def diff_map(manager: ChatSessionManager, key: str, branch_uid: str = "") -> dic
     snapshot = manager._map_snapshot.get(snap_key)
 
     if branch_uid:
-        # 分支 agent：视图 = 分支子树；快照也按分支子树存
+        # 分支 agent：视图 = 分支子树；快照也按分支子树投影存
         scope = _extract_branch_root(full_root, branch_uid) if isinstance(full_root, dict) else None
         if scope is None:
             return {"error": "你的分支不存在或已被删除（根节点 uid 不在脑图中）"}
         if snapshot is None:
-            manager._map_snapshot[snap_key] = {"root": json.loads(json.dumps(scope))}
+            manager._map_snapshot[snap_key] = _snapshot_project(scope)
             return {
                 "full": True,
                 "scope": "branch",
@@ -3074,58 +3120,47 @@ def diff_map(manager: ChatSessionManager, key: str, branch_uid: str = "") -> dic
                 "hint": "首轮返回你分支的骨架（仅你的分支内容）。需要分支内某节点完整内容时调 get_subtree(uid)。",
             }
         root = scope
-        old_root = _state_root(snapshot)
-        # 快照可能是旧格式全图（branch 收紧前/服务升级瞬间）——按分支裁剪
-        if isinstance(old_root, dict) and old_root.get("data", {}).get("uid") != branch_uid:
-            old_scope = _extract_branch_root(old_root, branch_uid)
-            old_root = old_scope if old_scope is not None else {"data": {}, "children": []}
     else:
         root = full_root
         if snapshot is None:
-            manager._map_snapshot[snap_key] = json.loads(json.dumps(current))
+            manager._map_snapshot[snap_key] = _snapshot_project(root if isinstance(root, dict) else None)
             return {
                 "full": True,
                 "tree": slim_tree(root, text_limit=60, note_limit=-1, show_child_count=True) if isinstance(root, dict) else "",
                 "node_count": len(_index_by_uid(root)) if isinstance(root, dict) else 0,
                 "hint": "首轮返回骨架（文本截断 60 字符、备注只显示标记）。需要某分支完整内容时调 get_subtree(uid)。",
             }
-        old_root = _state_root(snapshot)
 
-    cur_idx = _index_by_uid(root) if isinstance(root, dict) else {}
-    old_idx = _index_by_uid(old_root) if isinstance(old_root, dict) else {}
-    cur_par = _index_with_parent(root) if isinstance(root, dict) else {}
-    old_par = _index_with_parent(old_root) if isinstance(old_root, dict) else {}
+    cur_nodes = _snapshot_project(root if isinstance(root, dict) else None)["nodes"]
+    old_nodes = _snapshot_nodes(snapshot, branch_uid)
     added, removed, changed = [], [], []
-    for uid, node in cur_idx.items():
-        if uid not in old_idx:
-            added.append(_node_summary(node))
-        else:
-            old_data = old_idx[uid].get("data", {})
-            new_data = node.get("data", {})
-            old_text = _strip_html(old_data.get("text", ""))
-            new_text = _strip_html(new_data.get("text", ""))
-            old_note = _strip_html(old_data.get("note", ""))
-            new_note = _strip_html(new_data.get("note", ""))
-            moved = old_par.get(uid, "") != cur_par.get(uid, "")
-            if old_text != new_text or old_note != new_note or moved:
-                entry: dict = {"uid": uid, "old_text": old_text, "new_text": new_text}
-                if old_note != new_note:
-                    entry["old_note"] = old_note
-                    entry["new_note"] = new_note
-                if moved:
-                    entry["moved"] = True
-                    entry["old_parent"] = old_par.get(uid, "")
-                    entry["new_parent"] = cur_par.get(uid, "")
-                changed.append(entry)
-    for uid, node in old_idx.items():
-        if uid not in cur_idx:
-            removed.append(_node_summary(node))
-    # Snapshot moves forward with every diff — per (map, branch)。
-    # 分支模式下 root == 分支子树，快照存分支子树视图（和首轮一致）；root 存全图
-    if branch_uid:
-        manager._map_snapshot[snap_key] = {"root": json.loads(json.dumps(root))}
-    else:
-        manager._map_snapshot[snap_key] = json.loads(json.dumps(current))
+    for uid, cur_info in cur_nodes.items():
+        old_info = old_nodes.get(uid)
+        if old_info is None:
+            added.append({"uid": uid, "text": cur_info["text"]})
+            continue
+        old_text = old_info.get("text", "")
+        new_text = cur_info["text"]
+        old_note = old_info.get("note", "")
+        new_note = cur_info["note"]
+        old_parent = old_info.get("parent", "")
+        new_parent = cur_info["parent"]
+        moved = old_parent != new_parent
+        if old_text != new_text or old_note != new_note or moved:
+            entry: dict = {"uid": uid, "old_text": old_text, "new_text": new_text}
+            if old_note != new_note:
+                entry["old_note"] = old_note
+                entry["new_note"] = new_note
+            if moved:
+                entry["moved"] = True
+                entry["old_parent"] = old_parent
+                entry["new_parent"] = new_parent
+            changed.append(entry)
+    for uid, old_info in old_nodes.items():
+        if uid not in cur_nodes:
+            removed.append({"uid": uid, "text": old_info.get("text", "")})
+    # Snapshot moves forward with every diff — per (map, branch) 使用轻量投影（不含 imgMap 等大负载）
+    manager._map_snapshot[snap_key] = {"_proj": True, "nodes": cur_nodes}
     return {"full": False, "added": added, "removed": removed, "changed": changed}
 
 
@@ -3160,9 +3195,9 @@ def _load_doc_for_write(manager: ChatSessionManager, key: str):
         except Exception as exc:
             logger.warning("read %s failed: %s", key, exc)
     if not file_md:
-        # 磁盘文件不存在/为空时退化为内存状态
+        # 磁盘文件不存在/为空时退化为内存状态（深拷贝，避免提交前修改污染 _map_state）
         current = manager._map_state.get(key) or {}
-        file_md = dict(current) if isinstance(current, dict) else {}
+        file_md = copy.deepcopy(current) if isinstance(current, dict) else {}
 
     # 用磁盘树构建 uid 索引
     disk_root = file_md.get("root", file_md)
@@ -3413,20 +3448,21 @@ def _commit_map(manager: ChatSessionManager, key: str, doc: dict, new_data: dict
     manager._map_ver[key] = _ensure_map_ver_cs(manager, key) + 1
     writer_key = session_key(key, branch_uid)
     if branch_uid:
-        # 分支写者：diff 快照只前移自己的分支子树（分支收紧 2026-09-03）——
-        # 分支 agent 的快照模型是 {root: 分支子树}，若存全图会让它下次 diff
-        # 把其他分支的并发改动误算进自己分支的变化
+        # 分支写者：diff 快照只前移自己的分支子树投影（分支收紧 2026-09-03）——
+        # 避免把其他分支的并发改动误算进自己分支的 diff，也不拷贝 imgMap 大负载
         wscope = _extract_branch_root(_state_root(new_data), branch_uid) if isinstance(new_data, dict) else None
-        manager._map_snapshot[writer_key] = {"root": json.loads(json.dumps(wscope))} if wscope is not None else json.loads(json.dumps(new_data))
+        manager._map_snapshot[writer_key] = _snapshot_project(
+            wscope if wscope is not None else _state_root(new_data)
+        )
     else:
-        manager._map_snapshot[writer_key] = json.loads(json.dumps(new_data))
+        manager._map_snapshot[writer_key] = _snapshot_project(_state_root(new_data))
     # 落盘（原子写）
     fpath = Path(PROJECT_CWD) / key
     if key.endswith(".smm.json"):
         try:
             if fpath.is_file():
                 backup = fpath.with_suffix(fpath.suffix + ".aibak")
-                backup.write_text(fpath.read_text(encoding="utf-8"), encoding="utf-8")
+                shutil.copyfile(fpath, backup)
             doc["mindMapData"] = new_data
             doc["_comind_ver"] = manager._map_ver[key]
             _atomic_write(fpath, json.dumps(doc, ensure_ascii=False, indent=2))
@@ -3477,31 +3513,6 @@ def apply_map(manager: ChatSessionManager, key: str, tree: dict, branch_uid: str
     return None
 
 
-def _merge_ai_tree(node: dict, old_by_uid: dict) -> dict:
-    """合并 AI 提交的新树：已有节点只接受 text 变更，新节点补默认字段。"""
-    data = node.get("data", {}) if isinstance(node.get("data"), dict) else {}
-    uid = data.get("uid")
-    if uid and uid in old_by_uid:
-        # 已有节点：以文件原值为准，AI 只能改 text
-        merged = dict(old_by_uid[uid].get("data", {}))
-        if "text" in data:
-            merged["text"] = data["text"]
-        data = merged
-    else:
-        data = dict(data)
-        data.setdefault("uid", str(uuid.uuid4()))
-        data.setdefault("richText", True)
-        data.setdefault("expand", True)
-        data.setdefault("isActive", False)
-        t = data.get("text", "")
-        if data.get("richText") and isinstance(t, str) and t and "<" not in t:
-            data["text"] = f"<p>{t}</p>"
-    return {
-        "data": data,
-        "children": [_merge_ai_tree(c, old_by_uid) for c in node.get("children", [])],
-    }
-
-
 _HTML_TAG_HINT = re.compile(
     r"<(p|br|span|div|b|i|u|strong|em|a|img|code|pre|ul|ol|li|table|tr|td|th|font|h[1-6])\b",
     re.I,
@@ -3522,6 +3533,35 @@ def _escape_plain_text(text: str) -> str:
     if "&lt;" in text or "&gt;" in text or "&amp;" in text:
         return text
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _merge_ai_tree(node: dict, old_by_uid: dict) -> dict:
+    """合并 AI 提交的新树：已有节点只接受 text 变更，新节点补默认字段。"""
+    data = node.get("data", {}) if isinstance(node.get("data"), dict) else {}
+    uid = data.get("uid")
+    if uid and uid in old_by_uid:
+        # 已有节点：以文件原值为准，AI 只能改 text
+        merged = dict(old_by_uid[uid].get("data", {}))
+        if "text" in data:
+            t_upd = data["text"]
+            if merged.get("richText") and isinstance(t_upd, str) and t_upd and not _HTML_TAG_HINT.search(t_upd):
+                merged["text"] = f"<p>{_escape_plain_text(t_upd)}</p>"
+            else:
+                merged["text"] = t_upd
+        data = merged
+    else:
+        data = dict(data)
+        data.setdefault("uid", str(uuid.uuid4()))
+        data.setdefault("richText", True)
+        data.setdefault("expand", True)
+        data.setdefault("isActive", False)
+        t = data.get("text", "")
+        if data.get("richText") and isinstance(t, str) and t and not _HTML_TAG_HINT.search(t):
+            data["text"] = f"<p>{_escape_plain_text(t)}</p>"
+    return {
+        "data": data,
+        "children": [_merge_ai_tree(c, old_by_uid) for c in node.get("children", [])],
+    }
 
 
 def _new_node(text: str) -> dict:
