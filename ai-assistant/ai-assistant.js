@@ -489,10 +489,9 @@
       .join("&");
     return qs ? base + (base.indexOf("?") >= 0 ? "&" : "?") + qs : base;
   }
+  const _ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   function esc(s) {
-    const d = document.createElement("div");
-    d.textContent = s;
-    return d.innerHTML;
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => _ESC_MAP[c]);
   }
 
   /* ── DOM ── */
@@ -2102,9 +2101,12 @@
     return list.length ? list[0] : null;
   }
   function stripHtml(t) {
-    const d = document.createElement("div");
-    d.innerHTML = t || "";
-    return d.textContent.trim();
+    if (!t) return "";
+    try {
+      return (new DOMParser().parseFromString(String(t), "text/html").body.textContent || "").trim();
+    } catch (e) {
+      return String(t).replace(/<[^>]*>/g, "").trim();
+    }
   }
   function nodeAssist() {
     const node = activeNode();

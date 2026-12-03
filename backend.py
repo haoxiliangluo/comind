@@ -1,10 +1,11 @@
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-import json, os, sys, zipfile, datetime, threading, traceback
+import json, math, os, sys, zipfile, datetime, threading, traceback
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 import chat_service
 
@@ -40,6 +41,33 @@ def _ensure_standard_streams() -> None:
 _ensure_standard_streams()
 
 app = FastAPI()
+
+
+@app.middleware("http")
+async def _csrf_origin_guard(request: Request, call_next):
+    """Block cross-site / cross-origin browser mutations while allowing same-origin & local CLI/MCP callers."""
+    if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked"})
+        origin = request.headers.get("origin")
+        if origin is not None:
+            parsed = urlparse(origin.strip())
+            origin_host = (parsed.hostname or "").lower()
+            origin_port = parsed.port or (
+                443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else None
+            )
+            req_host_hdr = (request.headers.get("host") or "").strip()
+            parsed_req = urlparse(f"http://{req_host_hdr}") if req_host_hdr else None
+            req_host = (parsed_req.hostname or "").lower() if parsed_req else ""
+            req_port = (
+                (parsed_req.port or (443 if request.url.scheme == "https" else 80))
+                if parsed_req and req_host
+                else None
+            )
+            if not origin_host or not req_host or origin_host != req_host or origin_port != req_port:
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked"})
+    return await call_next(request)
 
 
 @app.exception_handler(Exception)
@@ -304,6 +332,42 @@ def api_load(name: str = Query(..., description="文件名")):
     return load_from_file(name)
 
 
+_UI_TOP_KEYS = {"view"}
+_UI_DATA_KEYS = {"isActive", "expand"}
+_UI_NODE_KEYS = {"smmVersion"}
+
+
+def _strip_ui_node(node):
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k in _UI_NODE_KEYS:
+            continue
+        if k == "data" and isinstance(v, dict):
+            out[k] = {dk: dv for dk, dv in v.items() if dk not in _UI_DATA_KEYS}
+        elif k == "children" and isinstance(v, list):
+            out[k] = [_strip_ui_node(c) for c in v]
+        else:
+            out[k] = v
+    return out
+
+
+def _strip_ui(md):
+    """深拷贝 mindMapData，剥离纯 UI 状态字段后用于比较"""
+    if not isinstance(md, dict):
+        return md
+    result = {}
+    for k, v in md.items():
+        if k in _UI_TOP_KEYS:
+            continue
+        if k == "root" and isinstance(v, dict):
+            result[k] = _strip_ui_node(v)
+        else:
+            result[k] = v
+    return result
+
+
 def _ensure_map_ver(name: str) -> int:
     """返回脑图的当前写版本号。内存中没有时从磁盘 _comind_ver 恢复（服务重启场景）。"""
     ver = chat_manager._map_ver.get(name)
@@ -314,8 +378,9 @@ def _ensure_map_ver(name: str) -> int:
     disk_ver = 0
     if fpath.is_file():
         try:
-            doc = json.loads(fpath.read_text())
-            disk_ver = doc.get("_comind_ver", 0)
+            doc = json.loads(fpath.read_text(encoding="utf-8"))
+            raw_ver = doc.get("_comind_ver", 0)
+            disk_ver = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
         except Exception:
             pass
     chat_manager._map_ver[name] = disk_ver
@@ -332,6 +397,8 @@ def api_ver(name: str = Query(...)):
 
 @app.post("/api/save")
 def api_save(name: str = Query(...), body: dict = None, version: int = 0):
+    if not isinstance(body, dict):
+        raise HTTPException(400, "无效的脑图数据 / Invalid mind map payload")
     name = _normalize_workspace_file_name(name, allowed_exts=(".smm.json",), default_ext=".smm.json")
     fpath = Path(WORKSPACE) / name
     os.makedirs(WORKSPACE, exist_ok=True)
@@ -353,44 +420,8 @@ def api_save(name: str = Query(...), body: dict = None, version: int = 0):
             except Exception:
                 disk_doc = None
                 disk_read_failed = True  # 磁盘读失败 → 放行覆盖重建（不误判 conflict）
-        body_md = (body or {}).get("mindMapData") if isinstance(body, dict) else None
+        body_md = body.get("mindMapData")
         disk_md = (disk_doc or {}).get("mindMapData") if isinstance(disk_doc, dict) else None
-        # ⚠️ 比较时排除纯 UI 状态（2026-08-06 多端 false conflict 根治）：
-        # - 顶层 view：视口滚动/缩放，每台设备不同
-        # - 树节点 data.isActive：当前选中节点，每台设备不同
-        # - 树节点 data.expand：折叠/展开状态，每台设备不同
-        # 这些字段变化不算"内容修改"，不应递增版本号。
-        # 顶层 smmVersion 也排除（copyRenderTree 可能注入）。
-        _UI_TOP_KEYS = {'view'}
-        _UI_DATA_KEYS = {'isActive', 'expand'}
-        _UI_NODE_KEYS = {'smmVersion'}
-        def _strip_ui(md):
-            """深拷贝 mindMapData，剥离纯 UI 状态字段后用于比较"""
-            if not isinstance(md, dict):
-                return md
-            result = {}
-            for k, v in md.items():
-                if k in _UI_TOP_KEYS:
-                    continue
-                if k == 'root' and isinstance(v, dict):
-                    result[k] = _strip_ui_node(v)
-                else:
-                    result[k] = v
-            return result
-        def _strip_ui_node(node):
-            if not isinstance(node, dict):
-                return node
-            out = {}
-            for k, v in node.items():
-                if k in _UI_NODE_KEYS:
-                    continue
-                if k == 'data' and isinstance(v, dict):
-                    out[k] = {dk: dv for dk, dv in v.items() if dk not in _UI_DATA_KEYS}
-                elif k == 'children' and isinstance(v, list):
-                    out[k] = [_strip_ui_node(c) for c in v]
-                else:
-                    out[k] = v
-            return out
         content_changed = _strip_ui(body_md) != _strip_ui(disk_md)
 
         if content_changed and version < cur_ver and not disk_read_failed:
@@ -476,7 +507,17 @@ def api_rename(old_name: str = Query(...), new_name: str = Query(...)):
 # ─── AI 助理 API ───
 
 def _check_map_key(map_key: str):
-    if "/" in map_key or ".." in map_key or "\\" in map_key:
+    if (
+        not map_key
+        or not map_key.strip()
+        or map_key in (".", "..")
+        or "/" in map_key
+        or "\\" in map_key
+        or ".." in map_key
+        or ":" in map_key
+        or "\x00" in map_key
+        or any(ord(c) < 32 for c in map_key)
+    ):
         raise HTTPException(400, "非法的脑图名 / Invalid mind map name")
 
 class ChatPromptBody(BaseModel):
@@ -498,11 +539,6 @@ class BackgroundBody(BaseModel):
 class ApplyBody(BaseModel):
     key: str
     tree: dict
-    branch_uid: str = ""
-
-class OpsBody(BaseModel):
-    key: str
-    ops: list
     branch_uid: str = ""
 
 @app.post("/api/chat/{map_key}/prompt")
@@ -548,6 +584,10 @@ def api_agent_task(body: AgentTaskBody):
     不让模型靠 prompt 自觉。
     """
     _check_map_key(body.map_key)
+    if body.caller_map_key:
+        _check_map_key(body.caller_map_key)
+    if not math.isfinite(body.timeout) or body.timeout <= 0 or body.timeout > 1800:
+        raise HTTPException(400, "invalid timeout")
     message = (body.message or "").strip()
     if body.brief is not None:
         brief = body.brief.model_dump()
@@ -910,7 +950,8 @@ import time as _time
 
 @app.post("/api/editing/{map_key}/lock")
 def api_editing_lock(map_key: str, body: dict):
-    uid = body.get("uid", "")
+    _check_map_key(map_key)
+    uid = body.get("uid", "") if isinstance(body, dict) else ""
     if not uid:
         raise HTTPException(400, "uid required")
     chat_manager._human_editing[map_key] = {"uid": uid, "ts": _time.time()}
@@ -919,6 +960,7 @@ def api_editing_lock(map_key: str, body: dict):
 
 @app.post("/api/editing/{map_key}/unlock")
 def api_editing_unlock(map_key: str):
+    _check_map_key(map_key)
     chat_manager._human_editing.pop(map_key, None)
     return {"status": "unlocked"}
 
@@ -932,8 +974,23 @@ def index():
 
 # ─── 编辑器页面 ───
 
+def _safe_js_json(val) -> str:
+    """Serialize JSON safely for inline <script> injection (prevents </script> breakout)."""
+    return (
+        json.dumps(val, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 @app.get("/editor", response_class=HTMLResponse)
 def editor(name: str = Query("", description="文件名")):
+    if not (name or "").strip():
+        return RedirectResponse(url="/", status_code=302)
+    name = _normalize_workspace_file_name(name)
     # 读取原始 index.html 并注入文件名
     index_path = _resource_path("index.html")
     with open(index_path, "r", encoding="utf-8") as f:
@@ -943,8 +1000,8 @@ def editor(name: str = Query("", description="文件名")):
 // ===== 后端接管模式 =====
 window.externalPublicPath = '/dist/';
 window.takeOverApp = true;
-window.currentFileName = {json.dumps(name)};
-window.currentFileExt = {json.dumps(name.rsplit('.', 1)[-1] if '.' in name else 'json')};
+window.currentFileName = {_safe_js_json(name)};
+window.currentFileExt = {_safe_js_json(name.rsplit('.', 1)[-1] if '.' in name else 'json')};
 let mindMapInstance = null;
 
 // 语言检测（与文件浏览器一致）：由 localStorage 的 SIMPLE_MIND_MAP_LANG 控制，默认中文
@@ -1208,7 +1265,7 @@ const getDataFromBackend = async () => {{
 // 保存时带版本，后端据此判断画布是否落后（防旧画布覆盖 AI 改动）
 // ⚠️ 版本号必须同步注入（服务端渲染）——异步 fetch 有竞态：
 // 页面初始化触发 data_change 自动保存时 version 还是 0 → 后端误判冲突 → 覆盖用户数据
-window.__comindMapVer = {_ensure_map_ver(name)};
+window.__comindMapVer = {int(_ensure_map_ver(name))};
 
 const setTakeOverAppMethods = (data) => {{
   window.takeOverAppMethods = {{}};
@@ -1372,8 +1429,6 @@ window.onload = async () => {{
             return tag  # 保持外部脚本
         return ''      # 去掉 inline 脚本
     html = _re.sub(r'<script[^>]*>.*?</script>', _keep_script, html, flags=_re.DOTALL)
-    # 在 </head> 之前注入接管脚本
-    html = html.replace('</head>', inject + '</head>')
 
     # 注入脑图切换器 + AI 助理
     ai_js = os.path.join(BASE_DIR, "ai-assistant", "ai-assistant.js")
@@ -1396,9 +1451,7 @@ window.onload = async () => {{
         f'{vendor_scripts}'
         f'<script src="/ai-assistant/ai-assistant.js?v={ai_ver}"></script>'
     )
-    html = html.replace('</body>', extra_inject + '</body>')
-    # katex 样式注入 head（渲染公式字体）
-    html = html.replace('</head>', katex_css + '</head>')
+    html = html.replace('</body>', extra_inject + '</body>', 1)
 
     # 注入中文字体优化 CSS（解决导出图片乱码问题）
     font_css = """
@@ -1411,7 +1464,8 @@ text.smm-text-node-wrap,
   font-family: "Microsoft YaHei", "微软雅黑", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "WenQuanYi Micro Hei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif !important;
 }
 </style>"""
-    html = html.replace('</head>', font_css + '</head>')
+    # 在 </head> 之前单次注入接管脚本 + katex 样式 + 字体 CSS
+    html = html.replace('</head>', inject + katex_css + font_css + '</head>', 1)
     return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 
@@ -1824,6 +1878,12 @@ async function createNew() {
 }
 
 // ─── Load file list ───
+function _escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+
 async function loadList() {
   const el = document.getElementById('fileList');
   try {
@@ -1838,10 +1898,10 @@ async function loadList() {
       const mt = new Date(f.mtime).toLocaleString(_L('zh-CN', 'en-US'), {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
       const dn = f.name.replace(/\\.(smm\\.json|xmind)$/, '');
       const sz = (f.size/1024).toFixed(0);
-      return `<div class="swipe-wrapper" data-name="${encodeURIComponent(f.name)}" ontouchstart="onPointerStart(event,this)" ontouchmove="onPointerMove(event)" ontouchend="onPointerEnd(event)" ontouchcancel="onPointerCancel()" oncontextmenu="onContextMenu(event,this)"><div class="swipe-action-delete" onclick="deleteFile(this.closest('.swipe-wrapper'))">${_L('删除', 'Delete')}</div><div class="file-item" onclick="onItemClick(event,this.closest('.swipe-wrapper'))"><span class="file-icon">${icon}</span><div class="file-info"><div class="file-name">${dn}</div><div class="file-meta">${mt} · ${sz}KB</div></div><span class="file-ext">${f.ext}</span></div></div>`;
+      return `<div class="swipe-wrapper" data-name="${encodeURIComponent(f.name)}" ontouchstart="onPointerStart(event,this)" ontouchmove="onPointerMove(event)" ontouchend="onPointerEnd(event)" ontouchcancel="onPointerCancel()" oncontextmenu="onContextMenu(event,this)"><div class="swipe-action-delete" onclick="deleteFile(this.closest('.swipe-wrapper'))">${_L('删除', 'Delete')}</div><div class="file-item" onclick="onItemClick(event,this.closest('.swipe-wrapper'))"><span class="file-icon">${icon}</span><div class="file-info"><div class="file-name">${_escHtml(dn)}</div><div class="file-meta">${_escHtml(mt)} · ${sz}KB</div></div><span class="file-ext">${_escHtml(f.ext)}</span></div></div>`;
     }).join('');
   } catch(e) {
-    el.innerHTML = '<div class="empty-state"><p>' + _L('加载失败: ', 'Load failed: ') + e.message + '</p></div>';
+    el.innerHTML = '<div class="empty-state"><p>' + _L('加载失败: ', 'Load failed: ') + _escHtml(e.message) + '</p></div>';
   }
 }
 
@@ -1867,7 +1927,11 @@ loadList();
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.environ.get("SMM_PORT", "8789"))
+    port = int(os.environ.get("SMM_PORT") or "8789")
+    os.environ["SMM_PORT"] = str(port)
+    host = os.environ.get("SMM_HOST") or "0.0.0.0"
     if getattr(sys, "frozen", False) and os.environ.get("SMM_NO_BROWSER") != "1":
-        threading.Timer(1.2, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
-    uvicorn.run(app, host="0.0.0.0", port=port)
+        t = threading.Timer(1.2, lambda: webbrowser.open(f"http://127.0.0.1:{port}"))
+        t.daemon = True
+        t.start()
+    uvicorn.run(app, host=host, port=port)

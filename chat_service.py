@@ -771,7 +771,7 @@ class ChatSession:
         # 本实例（8790），两个进程各有一份 _map_state：用户在画布上的编辑只会进
         # 8790 的内存，AI 却从 8789 的内存读 → 永远看不到用户新增/修改的节点
         # （磁盘文件是唯一共享真相，而写入路径按磁盘走，所以只有「AI 改 → 用户能看到」）。
-        env["SMM_API_BASE"] = f"http://localhost:{os.environ.get('SMM_PORT', '8790')}"
+        env["SMM_API_BASE"] = f"http://127.0.0.1:{os.environ.get('SMM_PORT') or '8789'}"
         env["MAP_KEY"] = self.map_key
         env["BRANCH_UID"] = self.branch_uid
         env.setdefault("PI_CODING_AGENT_DIR", str(_DATA_DIR / "pi-agent"))
@@ -830,8 +830,8 @@ class ChatSession:
         tools = ("read,grep,find,ls,write,edit,bash,codemode,"
                  "get_mindmap,get_mindmap_diff,get_subtree,get_background,"
                  "get_node_image,update_mindmap,replace_mindmap,web_fetch,"
-                 # 横向编排：看图上的助理 + 委派给它们（后端做环检测/限深/超时传播）
-                 "list_agents,ask_agent,"
+                 # 跨图与横向编排：看可用图、看助理/读历史 + 委派给它们（后端做环检测/限深/超时传播）
+                 "list_maps,list_agents,get_agent_history,ask_agent,"
                  # 协作台：建议/实现挂在具体问题节点下，总览算出来不存节点
                  "open_collab,append_collab,collab_overview")
 
@@ -3089,8 +3089,9 @@ def _ensure_map_ver_cs(manager: ChatSessionManager, key: str) -> int:
     disk_ver = 0
     if fpath.is_file():
         try:
-            doc = json.loads(fpath.read_text())
-            disk_ver = doc.get("_comind_ver", 0)
+            doc = json.loads(fpath.read_text(encoding="utf-8"))
+            raw_ver = doc.get("_comind_ver", 0)
+            disk_ver = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
         except Exception:
             pass
     manager._map_ver[key] = disk_ver

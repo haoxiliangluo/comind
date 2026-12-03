@@ -5,12 +5,12 @@
 - **零依赖**：只用 Python 标准库，不需要 pip install。
 - **双传输**：stdio（默认，本地 CLI 客户端）与 Streamable HTTP（`--transport http`，
   给 web/远程/容器里的客户端）。同一份逻辑，换传输不换行为。
-- **薄转发**：所有操作转发给本机 comind 服务（默认 127.0.0.1:8790），脑图逻辑只有一份。
+- **薄转发**：所有操作转发给本机 comind 服务（默认 127.0.0.1:8789），脑图逻辑只有一份。
 - **只读 + 委派**：本 server 不暴露任何写工具。改图统一通过 `ask_agent` 交给脑图里的
   AI 助理执行——外部 AI 看得见、改不了，写入留在助理的会话里可追溯。
 
 环境变量：
-- SMM_API_BASE / SMM_PORT   连哪个 comind 服务（默认 http://127.0.0.1:8790）
+- SMM_API_BASE / SMM_PORT   连哪个 comind 服务（默认 http://127.0.0.1:8789）
 - COMIND_MCP_TIMEOUT        单次请求超时秒数（默认 120）
 - COMIND_MCP_TOKEN          HTTP 传输的 Bearer token（等价于 --token）
 
@@ -38,7 +38,7 @@ import urllib.request
 
 API_BASE = (
     os.environ.get("SMM_API_BASE")
-    or "http://127.0.0.1:" + os.environ.get("SMM_PORT", "8790")
+    or "http://127.0.0.1:" + (os.environ.get("SMM_PORT") or "8789")
 ).rstrip("/")
 TIMEOUT = float(os.environ.get("COMIND_MCP_TIMEOUT", "120"))
 SERVER_NAME = "comind"
@@ -125,7 +125,7 @@ def tool_list_agents(args: dict) -> str:
     mk = _need(args, "map_key")
     if not mk:
         return json.dumps({"error": "缺少 map_key"}, ensure_ascii=False)
-    return _http("GET", "/api/chat/%s/agents" % urllib.parse.quote(mk))
+    return _http("GET", "/api/chat/%s/agents" % urllib.parse.quote(mk, safe=""))
 
 
 BRIEF_LABELS = (

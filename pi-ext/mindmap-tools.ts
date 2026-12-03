@@ -5,7 +5,7 @@ import { Type } from "typebox";
 // 不再硬编码 8789（那是打包版实例，与浏览器在用的实例不是同一个进程，
 // 读接口会命中另一份 _map_state → 看不到用户画布上的编辑）。
 const API_BASE =
-  process.env.SMM_API_BASE || `http://localhost:${process.env.SMM_PORT || "8790"}`;
+  process.env.SMM_API_BASE || `http://127.0.0.1:${process.env.SMM_PORT || "8789"}`;
 const MAP_KEY = process.env.MAP_KEY || "";
 const BRANCH_UID = process.env.BRANCH_UID || "";
 const K = encodeURIComponent(MAP_KEY);
@@ -13,11 +13,15 @@ const B = encodeURIComponent(BRANCH_UID);
 
 async function apiFetch(path: string, init?: RequestInit): Promise<string> {
   const url = `${API_BASE}${path}`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(30000), ...init });
-  if (!resp.ok) {
-    return JSON.stringify({ error: `HTTP ${resp.status}`, url, body: await resp.text().catch(() => "") });
+  try {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(30000), ...init });
+    if (!resp.ok) {
+      return JSON.stringify({ error: `HTTP ${resp.status}`, url, body: await resp.text().catch(() => "") });
+    }
+    return await resp.text();
+  } catch (err) {
+    return JSON.stringify({ error: String(err), url });
   }
-  return resp.text();
 }
 
 function truncate(text: string, maxLen: number = 8000): string {
@@ -231,20 +235,45 @@ export default function (pi: ExtensionAPI) {
       .replace(/>/g, "&gt;");
   }
 
+  function parseOutlineLine(line: string): { indent: number; uid: string; text: string } {
+    const indent = line.match(/^\s*/)?.[0].length || 0;
+    const uidMatch = line.match(/\s+#([^\s〔\[]+)/);
+    const uid = uidMatch ? uidMatch[1] : "";
+    const text = line
+      .replace(/^\s*-\s*/, "")
+      .replace(/\s+#[^\s〔\[]+.*$/, "")
+      .replace(/\s*\[\d+子\].*$/, "")
+      .trim();
+    return { indent, uid, text };
+  }
+
+  function parseApplyError(raw: string): string | null {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.error) return String(parsed.error);
+      if (Array.isArray(parsed?.errors) && parsed.errors.length > 0 && !parsed.applied) {
+        return String(parsed.errors[0]);
+      }
+    } catch {}
+    return null;
+  }
+
   /** 从 outline 文本里找某节点下的直接子节点（只解析一层）。 */
   function directChildren(outline: string, parentUid: string): { text: string; uid: string }[] {
     const lines = outline.split("\n");
     let depth = -1;
+    let childIndent = -1;
     const out: { text: string; uid: string }[] = [];
     for (const line of lines) {
-      const indent = line.match(/^\s*/)?.[0].length || 0;
-      const uidMatch = line.match(/#([0-9a-f-]{36})\s*$/);
-      const ownUid = line.match(/#([0-9a-f-]{36})/)?.[1] || "";
-      const text = line.replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
-      if (!uidMatch && ownUid === parentUid) { depth = indent; continue; }
-      if (depth === -1) continue;
+      if (!line.trim()) continue;
+      const { indent, uid, text } = parseOutlineLine(line);
+      if (depth === -1) {
+        if (uid === parentUid) depth = indent;
+        continue;
+      }
       if (indent <= depth) break;
-      if (ownUid) out.push({ text, uid: ownUid });
+      if (childIndent === -1) childIndent = indent;
+      if (indent === childIndent && uid) out.push({ text, uid });
     }
     return out;
   }
@@ -341,15 +370,31 @@ export default function (pi: ExtensionAPI) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key: MAP_KEY, ops, branch_uid: BRANCH_UID }),
       });
-      const after = await findCollab(target);
+      const err = parseApplyError(raw);
+      const after = err ? null : await findCollab(target);
+      if (err || !after) {
+        return {
+          isError: true,
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              created: false,
+              node_uid: target,
+              error: err || "协作台创建失败",
+              apply: truncate(raw, 800),
+            }),
+          }],
+          details: {},
+        };
+      }
       return {
         content: [{
           type: "text" as const,
           text: JSON.stringify({
             created: true,
             node_uid: target,
-            collab_uid: after?.collabUid || "",
-            sections: after?.sections || {},
+            collab_uid: after.collabUid,
+            sections: after.sections,
             apply: truncate(raw, 800),
           }),
         }],
@@ -424,6 +469,14 @@ export default function (pi: ExtensionAPI) {
           branch_uid: BRANCH_UID,
         }),
       });
+      const err = parseApplyError(raw);
+      if (err) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: JSON.stringify({ ok: false, node_uid: nodeUid, section, error: err, apply: truncate(raw, 600) }) }],
+          details: {},
+        };
+      }
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, node_uid: nodeUid, section, entry, apply: truncate(raw, 600) }) }], details: {} };
     },
   });
@@ -448,37 +501,42 @@ export default function (pi: ExtensionAPI) {
       const found: any[] = [];
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const indent = line.match(/^\s*/)?.[0].length || 0;
-        const ownUid = line.match(/#([0-9a-f-]{36})/)?.[1] || "";
-        const text = line.replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
+        if (!line.trim()) continue;
+        const { indent, uid: ownUid, text } = parseOutlineLine(line);
         if (text !== COLLAB_TITLE || !ownUid) continue;
         // 向上一层找挂载节点
         let parentText = "";
         let parentUid = "";
         for (let j = i - 1; j >= 0; j--) {
-          const pIndent = lines[j].match(/^\s*/)?.[0].length || 0;
-          if (pIndent < indent) {
-            parentText = lines[j].replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
-            parentUid = lines[j].match(/#([0-9a-f-]{36})/)?.[1] || "";
+          if (!lines[j].trim()) continue;
+          const p = parseOutlineLine(lines[j]);
+          if (p.indent < indent) {
+            parentText = p.text;
+            parentUid = p.uid;
             break;
           }
         }
         const sections: Record<string, { count: number; last: string }> = {};
         let sectionIndent = -1;
+        let itemIndent = -1;
         let current = "";
         for (let j = i + 1; j < lines.length; j++) {
-          const sIndent = lines[j].match(/^\s*/)?.[0].length || 0;
+          if (!lines[j].trim()) continue;
+          const { indent: sIndent, text: sText } = parseOutlineLine(lines[j]);
           if (sIndent <= indent) break;
-          const sText = lines[j].replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
-          if (COLLAB_SECTIONS.includes(sText)) {
+          if (COLLAB_SECTIONS.includes(sText) && (sectionIndent === -1 || sIndent === sectionIndent)) {
             sectionIndent = sIndent;
+            itemIndent = -1;
             current = sText;
             sections[current] = { count: 0, last: "" };
             continue;
           }
           if (current && sIndent > sectionIndent) {
-            sections[current].count += 1;
-            sections[current].last = sText;
+            if (itemIndent === -1) itemIndent = sIndent;
+            if (sIndent === itemIndent) {
+              sections[current].count += 1;
+              sections[current].last = sText;
+            }
           }
         }
         found.push({ parent: parentText, parent_uid: parentUid, collab_uid: ownUid, sections });
@@ -509,7 +567,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId: string, params: { uid: string; map_key?: string }) {
       const target = String((params && params.map_key) || "").trim();
-      if (target && target !== MAP_KEY) {
+      if (target) {
         const raw = await apiFetch(
           `/api/mindmap/peek_subtree?key=${encodeURIComponent(target)}&uid=${encodeURIComponent(params.uid)}`,
         );
