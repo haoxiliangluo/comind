@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -40,7 +41,21 @@ def _ensure_standard_streams() -> None:
 
 _ensure_standard_streams()
 
-app = FastAPI()
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    yield
+    try:
+        chat_manager.shutdown()
+    except Exception:
+        pass
+    for s in _NULL_STREAMS:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+app = FastAPI(lifespan=_lifespan)
 
 
 @app.middleware("http")
@@ -84,15 +99,6 @@ async def json_exception_handler(request: Request, exc: Exception):
 
 # AI 助理会话管理器（pi --mode rpc 子进程池 + 脑图状态/diff/apply）
 chat_manager = chat_service.ChatSessionManager()
-
-
-@app.on_event("shutdown")
-def _shutdown_cleanup():
-    """后端退出时终止所有 pi 子进程（Windows 上避免孤儿 node 残留）。"""
-    try:
-        chat_manager.shutdown()
-    except Exception:
-        pass
 
 # PyInstaller 打包后资源解压在 _MEIPASS；开发模式为项目根目录
 if getattr(sys, "frozen", False):
@@ -314,11 +320,14 @@ def _normalize_new_map_name(name: str) -> str:
 async def api_save_xmind(request: Request, name: str = Query(..., description="文件名")):
     """接收 XMind 二进制 zip 数据，直接写入文件"""
     name = _normalize_workspace_file_name(name, allowed_exts=(".xmind",), default_ext=".xmind")
-    fpath = os.path.join(WORKSPACE, name)
-    os.makedirs(WORKSPACE, exist_ok=True)
     body = await request.body()
-    with open(fpath, "wb") as f:
-        f.write(body)
+    if len(body) > 100 * 1024 * 1024:
+        raise HTTPException(413, "文件过大（最大 100MB） / File too large")
+    fpath = Path(WORKSPACE) / name
+    os.makedirs(WORKSPACE, exist_ok=True)
+    lock = chat_manager._write_locks.setdefault(name, threading.Lock())
+    with lock:
+        chat_service._atomic_write_bytes(fpath, body)
     return {"status": "ok", "name": name}
 
 @app.get("/api/list")
@@ -451,9 +460,7 @@ def api_save(name: str = Query(...), body: dict = None, version: int = 0):
 def api_new(name: str = Query(..., description="新脑图文件名")):
     name = _normalize_new_map_name(name)
     os.makedirs(WORKSPACE, exist_ok=True)
-    fpath = os.path.join(WORKSPACE, name)
-    if os.path.exists(fpath):
-        raise HTTPException(409, f"文件 {name} 已存在 / File {name} already exists")
+    fpath = Path(WORKSPACE) / name
     default = {
         "mindMapData": {
             "root": {
@@ -469,27 +476,37 @@ def api_new(name: str = Query(..., description="新脑图文件名")):
         "lang": "zh",
         "localConfig": None,
     }
-    with open(fpath, "w", encoding="utf-8") as f:
-        json.dump(default, f, ensure_ascii=False, indent=2)
+    lock = chat_manager._write_locks.setdefault(name, threading.Lock())
+    with lock:
+        if fpath.exists():
+            raise HTTPException(409, f"文件 {name} 已存在 / File {name} already exists")
+        chat_service._atomic_write(fpath, json.dumps(default, ensure_ascii=False, indent=2))
     return {"status": "ok", "name": name}
 
 
 @app.post("/api/delete")
 def api_delete(name: str = Query(..., description="文件名")):
     name = _normalize_workspace_file_name(name)
-    fpath = os.path.join(WORKSPACE, name)
-    if not os.path.exists(fpath):
-        raise HTTPException(404, f"文件 {name} 不存在")
-    os.remove(fpath)
+    fpath = Path(WORKSPACE) / name
+    lock = chat_manager._write_locks.setdefault(name, threading.Lock())
+    with lock:
+        try:
+            fpath.unlink()
+        except FileNotFoundError:
+            raise HTTPException(404, f"文件 {name} 不存在")
+        chat_manager.on_map_deleted(name)
+        bg_path = Path(_background_path(name))
+        if bg_path.is_file():
+            try:
+                bg_path.unlink()
+            except OSError:
+                pass
     return {"status": "ok", "name": name}
 
 
 @app.post("/api/rename")
 def api_rename(old_name: str = Query(...), new_name: str = Query(...)):
     old_name = _normalize_workspace_file_name(old_name)
-    old_path = os.path.join(WORKSPACE, old_name)
-    if not os.path.exists(old_path):
-        raise HTTPException(404, f"文件 {old_name} 不存在 / File {old_name} not found")
     if old_name.endswith(".smm.json"):
         ext = ".smm.json"
     elif old_name.endswith(".xmind"):
@@ -497,10 +514,35 @@ def api_rename(old_name: str = Query(...), new_name: str = Query(...)):
     else:
         raise HTTPException(400, "不支持的文件类型 / Unsupported file type")
     new_name = _normalize_workspace_file_name(new_name, allowed_exts=(ext,), default_ext=ext)
-    new_path = os.path.join(WORKSPACE, new_name)
-    if os.path.exists(new_path):
-        raise HTTPException(409, f"文件 {new_name} 已存在 / File {new_name} already exists")
-    os.rename(old_path, new_path)
+    if old_name == new_name:
+        if not (Path(WORKSPACE) / old_name).exists():
+            raise HTTPException(404, f"文件 {old_name} 不存在 / File {old_name} not found")
+        return {"status": "ok", "old_name": old_name, "new_name": new_name}
+    old_path = Path(WORKSPACE) / old_name
+    new_path = Path(WORKSPACE) / new_name
+    k1, k2 = sorted([old_name, new_name])
+    l1 = chat_manager._write_locks.setdefault(k1, threading.Lock())
+    l2 = chat_manager._write_locks.setdefault(k2, threading.Lock())
+    with l1, l2:
+        if not old_path.exists():
+            raise HTTPException(404, f"文件 {old_name} 不存在 / File {old_name} not found")
+        same_fs_entry = new_path.exists() and os.path.samefile(old_path, new_path)
+        if new_path.exists() and not same_fs_entry:
+            raise HTTPException(409, f"文件 {new_name} 已存在 / File {new_name} already exists")
+        if same_fs_entry:
+            tmp_path = old_path.with_name(f".{old_name}.rename.tmp")
+            os.replace(old_path, tmp_path)
+            os.replace(tmp_path, new_path)
+        else:
+            os.replace(old_path, new_path)
+        chat_manager.on_map_renamed(old_name, new_name)
+        old_bg = Path(_background_path(old_name))
+        new_bg = Path(_background_path(new_name))
+        if old_bg.is_file():
+            try:
+                os.replace(old_bg, new_bg)
+            except OSError:
+                pass
     return {"status": "ok", "old_name": old_name, "new_name": new_name}
 
 
@@ -639,10 +681,10 @@ def api_agent_history(map_key: str = Query(...), handle: str = "", branch: str =
     return result
 
 @app.get("/api/chat/{map_key}/events")
-def api_chat_events(map_key: str, branch: str = ""):
+async def api_chat_events(map_key: str, request: Request, branch: str = ""):
     _check_map_key(map_key)
     return StreamingResponse(
-        chat_manager.events(map_key, branch),
+        chat_manager.async_events(map_key, branch, request=request),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -837,8 +879,9 @@ def api_background_get(name: str = Query(...)):
 def api_background_post(body: BackgroundBody, name: str = Query(...)):
     path = _background_path(name)
     os.makedirs(BACKGROUND_DIR, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(body.content)
+    lock = chat_manager._write_locks.setdefault(name, threading.Lock())
+    with lock:
+        chat_service._atomic_write(Path(path), body.content)
     return {"status": "ok"}
 
 @app.get("/api/mindmap/full")
@@ -1433,6 +1476,9 @@ window.onload = async () => {{
     # 注入脑图切换器 + AI 助理
     ai_js = os.path.join(BASE_DIR, "ai-assistant", "ai-assistant.js")
     ai_ver = int(os.path.getmtime(ai_js)) if os.path.exists(ai_js) else 0
+    ai_css = os.path.join(BASE_DIR, "ai-assistant", "ai-assistant.css")
+    ai_css_ver = int(os.path.getmtime(ai_css)) if os.path.exists(ai_css) else 0
+    ai_css_link = f'<link rel="stylesheet" href="/ai-assistant/ai-assistant.css?v={ai_css_ver}">'
     switcher_js = _resource_path("map-switcher.js")
     switcher_ver = int(os.path.getmtime(switcher_js)) if os.path.exists(switcher_js) else 0
     # Markdown 渲染器依赖（markdown-it / katex / DOMPurify，本地 vendor，零 CDN）
@@ -1464,8 +1510,8 @@ text.smm-text-node-wrap,
   font-family: "Microsoft YaHei", "微软雅黑", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "WenQuanYi Micro Hei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif !important;
 }
 </style>"""
-    # 在 </head> 之前单次注入接管脚本 + katex 样式 + 字体 CSS
-    html = html.replace('</head>', inject + katex_css + font_css + '</head>', 1)
+    # 在 </head> 之前单次注入接管脚本 + katex 样式 + ai-assistant 样式 + 字体 CSS
+    html = html.replace('</head>', inject + katex_css + ai_css_link + font_css + '</head>', 1)
     return HTMLResponse(content=html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 

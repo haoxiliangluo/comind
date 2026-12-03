@@ -246,6 +246,8 @@
   let _es = null;            // EventSource
   let _streaming = false;
   let _currentBubble = null;
+  let _streamRaw = "";
+  let _deltaRaf = 0;
   let _mindMap = null;
   let _currentBranch = "";   // "" = root agent（整张脑图）；非空 = 绑定分支 uid
   let _agents = [];          // 该脑图的所有 agent 列表（root + 各分支）
@@ -255,6 +257,10 @@
   const _sessionPageSize = 20;   // 历史列表每页 session 数（防卡顿：session 多时不整页渲染）
   let _pollTimer = null;         // 后台 agent 状态轮询（面板打开期间每 3s）
   let _agentsSnapshot = {};      // 上次轮询的 branch_uid → streaming，用于检测开始/完成
+  let _viewEpoch = 0;            // 单调视图代次：切会话/分支/关面板时递增，丢弃过期响应
+  let _sending = false;          // 发送进行中守卫：防连按双发及被 status 轮询误清气泡
+  let _domAbort = null;          // createDOM() 绑定的全局监听控制器（rebuildForLang 时销毁）
+  let _labelClickTimer = null;   // 区分分支标签单击聚焦与双击复制 @handle
 
   /* ── 消息区滚动策略：贴底才自动跟随，用户往上翻阅历史时绝不打断 ──
      以前的实现每来一个流式 delta / 每条新气泡都无条件 scrollTop=scrollHeight，
@@ -435,14 +441,15 @@
     });
     box.addEventListener("mousedown", hideSelBtn);
     box.addEventListener("scroll", hideSelBtn, { passive: true });
+    const docSig = _domAbort ? _domAbort.signal : undefined;
     // 点面板外/其他位置也收起浮标（选区已失效）
     document.addEventListener("mousedown", (ev) => {
       if (_selBtn && ev.target !== _selBtn) hideSelBtn();
-    }, true);
+    }, docSig ? { capture: true, signal: docSig } : true);
     document.addEventListener("selectionchange", () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed) hideSelBtn();
-    });
+    }, docSig ? { signal: docSig } : false);
   }
 
   /* ── 已读标记：localStorage 记每个 session 最后查看时间，历史列表据此显示未读红点 ── */
@@ -496,10 +503,17 @@
 
   /* ── DOM ── */
   function createDOM() {
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = "/ai-assistant/ai-assistant.css?v=" + Date.now();
-    document.head.appendChild(link);
+    if (_domAbort) {
+      try { _domAbort.abort(); } catch (_) {}
+    }
+    _domAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+    if (!document.querySelector('link[href*="/ai-assistant/ai-assistant.css"]')) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = "/ai-assistant/ai-assistant.css?v=" + Date.now();
+      document.head.appendChild(link);
+    }
 
     const fab = document.createElement("button");
     fab.id = "ai-fab"; fab.className = "ai-fab"; fab.title = t("assistant");
@@ -616,18 +630,27 @@
     document.getElementById("ai-pref-follow").addEventListener("change", (e) => {
       savePrefFollowBranch(e.target.checked);
     });
-    // 折叠组展开状态变化 → 记忆，重开面板保持
+    // 折叠组展开状态变化 → 记忆，重开面板保持（toggle 不冒泡，必须 capture）
     document.getElementById("ai-settings-drawer").addEventListener("toggle", (e) => {
       if (e.target && e.target.tagName === "DETAILS") saveSettingsGroupStates();
-    });
+    }, true);
     document.getElementById("ai-provider").addEventListener("change", onProviderChange);
     document.getElementById("ai-model").addEventListener("change", onModelChange);
     document.getElementById("ai-thinking").addEventListener("change", onThinkingChange);
     document.getElementById("ai-thinking-lock").addEventListener("click", onThinkingLockClick);
-    // 点击左上角分支标签 → 脑图聚焦到该分支根节点
-    document.getElementById("ai-agent-label").addEventListener("click", focusBranchNode);
-    // 双击（不聚焦节点，只复制短码）：习惯单命聚焦、双击复制互不干扰
-    document.getElementById("ai-agent-label").addEventListener("dblclick", copyAgentHandle);
+    // 点击左上角分支标签 → 延迟聚焦，避免双击复制 @handle 时先触发两次聚焦平移
+    document.getElementById("ai-agent-label").addEventListener("click", () => {
+      if (_labelClickTimer) clearTimeout(_labelClickTimer);
+      _labelClickTimer = setTimeout(() => {
+        _labelClickTimer = null;
+        focusBranchNode();
+      }, 220);
+    });
+    // 双击（不聚焦节点，只复制短码）：习惯单击聚焦、双击复制互不干扰
+    document.getElementById("ai-agent-label").addEventListener("dblclick", (e) => {
+      if (_labelClickTimer) { clearTimeout(_labelClickTimer); _labelClickTimer = null; }
+      copyAgentHandle(e);
+    });
 
     const input = document.getElementById("ai-input");
     input.addEventListener("keydown", onInputKeydown);
@@ -647,6 +670,7 @@
   /* ── 拖拽：header 拖动面板位置（PC/移动端统一逻辑，无移动端分支）── */
   function initDrag(panel, handle) {
     let dragging = false, sx, sy, sl, st;
+    const docOpts = _domAbort ? { signal: _domAbort.signal } : false;
     handle.style.cursor = "grab";
     handle.addEventListener("mousedown", (e) => {
       if (e.target.closest("button,select") || e.target.closest("#ai-agent-label")) return; // 不在按钮/下拉/分支标签上拖拽
@@ -663,8 +687,8 @@
       panel.style.left = Math.min(Math.max(0, sl + e.clientX - sx), maxLeft) + "px";
       panel.style.top = Math.min(Math.max(0, st + e.clientY - sy), maxTop) + "px";
       panel.style.right = "auto"; panel.style.bottom = "auto";
-    });
-    document.addEventListener("mouseup", () => { dragging = false; });
+    }, docOpts);
+    document.addEventListener("mouseup", () => { dragging = false; }, docOpts);
   }
 
   /* ── 拖拽调整大小：右下角 handle，尺寸记忆 localStorage（PC/移动端统一逻辑）── */
@@ -680,6 +704,7 @@
     const handle = document.getElementById("ai-resize");
     if (!handle) return;
     let resizing = false, sx, sy, sw, sh;
+    const docOpts = _domAbort ? { signal: _domAbort.signal } : false;
     handle.addEventListener("mousedown", (e) => {
       resizing = true;
       const r = panel.getBoundingClientRect();
@@ -692,7 +717,7 @@
       const h = Math.min(Math.max(sh + e.clientY - sy, 380), window.innerHeight - 100);
       panel.style.width = w + "px";
       panel.style.height = h + "px";
-    });
+    }, docOpts);
     document.addEventListener("mouseup", () => {
       if (!resizing) return;
       resizing = false;
@@ -700,7 +725,7 @@
         localStorage.setItem("comind_panel_size",
           JSON.stringify({ w: panel.offsetWidth, h: panel.offsetHeight }));
       } catch (_) {}
-    });
+    }, docOpts);
   }
 
   function togglePanel() {
@@ -714,44 +739,56 @@
       body: JSON.stringify({ open: !nowHidden }),
     }).catch(() => {});
     if (!nowHidden) {
+      const ep = ++_viewEpoch;
       // 恢复上次查看的 session（刷新后不固定回 root）；无记录/记录失效则默认流程
       const rec = readLastView();
       if (rec && rec.file) {
         fetch(apiQuery("all_sessions", { limit: 0 })).then((r) => r.json()).then((res) => {
+          if (ep !== _viewEpoch || panel.classList.contains("hidden")) return;
           const items = res.items || [];
           if (items.some((it) => it.file === rec.file)) {
             switchSession(rec.file, rec.branch || "");
             loadModels(); startPolling();
           } else { openPanelRoutine(); }
-        }).catch(() => openPanelRoutine());
+        }).catch(() => {
+          if (ep === _viewEpoch && !panel.classList.contains("hidden")) openPanelRoutine();
+        });
       } else if (rec && rec.branch) {
         // 新分支还没发消息（无 session 文件）——恢复到该分支而不是旧 session
         restoreBranch(rec.branch);
         loadModels(); startPolling();
       } else { openPanelRoutine(); }
-    } else { disconnectSSE(); stopPolling(); }
+    } else {
+      _viewEpoch++;
+      disconnectSSE();
+      stopPolling();
+    }
   }
   function openPanelRoutine() {
-    loadHistory(); connectSSE(); loadModels(); recoverStreamState(); refreshAgents(); startPolling();
+    loadHistory();
+    if (!connectSSE()) recoverStreamState();
+    loadModels();
+    refreshAgents();
+    startPolling();
   }
   // 恢复到「已绑定但还没发消息的分支」（无 session 文件）：
   // 清空消息区、挂到该分支的 SSE、等用户发消息时自然创建 session。
   // 区别于 switchSession——那里要求 session 文件已存在。
   function restoreBranch(branch) {
+    _viewEpoch++;
     _currentBranch = branch || "";
     _currentSessionFile = "";
     setStreaming(false);
     disconnectSSE();
     loadSessionStats();   // 切分支必须重算：用量条是 per-branch 的，不刷会显示上个分支的数字
-    const msgs = document.getElementById("ai-messages");
-    if (msgs) { msgs.innerHTML = ""; msgs.dataset.histSig = ""; }
-    _stickBottom = true;
+    clearMessages();
     const slist = document.getElementById("ai-session-list");
     if (slist) slist.classList.add("hidden");
+    const rlist = document.getElementById("ai-rollback-list");
+    if (rlist) rlist.classList.add("hidden");
     loadAgentLabel();
     refreshAgents();
-    connectSSE();
-    recoverStreamState();
+    if (!connectSSE()) recoverStreamState();
   }
   function openPanelFlash() {
     const panel = document.getElementById("ai-panel");
@@ -766,7 +803,7 @@
     // 幂等：已存在且连接打开（OPEN=1）时不重建；CONNECTING(0)/CLOSED(2) 说明
     // EventSource 对象还在但连接已断（浏览器自动重连中/失败）→ 必须重建，
     // 否则 prompt 发出去了 SSE 收不到，消息静默丢失（真机移动端"断联要刷新"根因）
-    if (_es && _es.readyState === 1) return;
+    if (_es && _es.readyState === 1) return false;
     if (_es) { try { _es.close(); } catch (_) {} _es = null; }
     _es = new EventSource(api("events"));
     _es.addEventListener("agent_start", () => setStreaming(true));
@@ -855,12 +892,15 @@
         if (typeof ev.ver === "number") window.__comindMapVer = ev.ver;
       } catch (_) {}
     });
+    return true;
   }
   function disconnectSSE() { if (_es) { _es.close(); _es = null; } }
 
   /* ── 状态恢复：页面刷新/SSE 重连/切换 session 后，与后端 streaming 状态双向对齐 ── */
   function recoverStreamState() {
+    const ep = _viewEpoch;
     fetch(api("status")).then(function(r) { return r.json(); }).then(function(d) {
+      if (ep !== _viewEpoch || _sending) return;
       // 双向同步：后端 streaming=false 时也要清掉残留的"思考中/中止"UI
       // （例如旧 session 在思考、切到空闲的新 session——不主动清就会残留）
       setStreaming(!!d.streaming);
@@ -875,12 +915,14 @@
       fetch("/api/ver?name=" + encodeURIComponent(mapKey()))
         .then(function(r) { return r.json(); })
         .then(function(d) {
+          if (ep !== _viewEpoch) return;
           const serverVer = (d && d.version) || 0;
           const localVer = window.__comindMapVer || 0;
           if (serverVer <= localVer || !_mindMap) return;
           fetch("/api/load?name=" + encodeURIComponent(mapKey()))
             .then(function(r) { return r.json(); })
             .then(function(data) {
+              if (ep !== _viewEpoch) return;
               const md = (data && data.mindMapData) || data || {};
               const root = md.root || null;
               if (root) {
@@ -909,11 +951,16 @@
     document.getElementById("ai-abort").classList.toggle("hidden", !on);
     // header 不显示「思考中」——聊天框内已有思考小窗实时展示
     // （aborting/switchingModel 等瞬时状态由各自的流程直接赋值 status）
-    if (!on) { _currentBubble = null; hideThinking(); }
+    if (!on) {
+      flushStreamRender();
+      _currentBubble = null;
+      _streamRaw = "";
+      hideThinking();
+    }
   }
 
   /* ── 思考小窗：thinking_start 出现、thinking_delta 流式更新、thinking_end 隐藏 ── */
-  let _thinkEl = null, _thinkText = "";
+  let _thinkEl = null, _thinkText = "", _thinkRaf = 0;
   function showThinking() {
     hideThinking();
     _thinkText = "";
@@ -925,16 +972,25 @@
     autoScroll(box);
     _thinkEl = div;
   }
-  function appendThinking(delta) {
-    if (!_thinkEl) showThinking();
-    _thinkText += delta || "";
+  function flushThinkingRender() {
+    if (_thinkRaf) { cancelAnimationFrame(_thinkRaf); _thinkRaf = 0; }
+    if (!_thinkEl) return;
     const body = _thinkEl.querySelector(".ai-thinking-body");
+    if (!body) return;
     body.textContent = _thinkText;
     // 固定小窗内自动滚到底部，始终显示最新思考内容（overflow hidden 无滚动条）
     body.scrollTop = body.scrollHeight;
     autoScroll();
   }
+  function appendThinking(delta) {
+    if (!_thinkEl) showThinking();
+    _thinkText += delta || "";
+    if (!_thinkRaf) {
+      _thinkRaf = requestAnimationFrame(flushThinkingRender);
+    }
+  }
   function hideThinking() {
+    if (_thinkRaf) { cancelAnimationFrame(_thinkRaf); _thinkRaf = 0; }
     if (_thinkEl) { _thinkEl.remove(); _thinkEl = null; }
     _thinkText = "";
   }
@@ -989,6 +1045,15 @@
       linkify: true,
       breaks: true // 聊天换行友好
     });
+    const defaultLinkOpen = _mdInst.renderer.rules.link_open ||
+      function (tokens, idx, options, env, self) {
+        return self.renderToken(tokens, idx, options);
+      };
+    _mdInst.renderer.rules.link_open = function (tokens, idx, options, env, self) {
+      tokens[idx].attrSet("target", "_blank");
+      tokens[idx].attrSet("rel", "noopener noreferrer");
+      return defaultLinkOpen(tokens, idx, options, env, self);
+    };
     return _mdInst;
   }
   // 数学公式预处理：把 \(...\) / $$...$$ / \[...\] 替换成占位符，markdown-it 渲染完再还原 katex HTML
@@ -1060,21 +1125,41 @@
     const m = getMd();
     if (!m) return renderMdFallback(src); // vendor 未加载兜底
     let html;
-    // 代码块内容不处理数学/表格：按 ``` 切分，偶数段是普通文本、奇数段是代码
+    // 代码块内容不处理数学/表格：按行首围栏切分（与 fenceUnclosed 一致，防行内 ``` 误切分）
     const math = [];
-    const parts = src.split("```");
-    let out = "";
-    for (let i = 0; i < parts.length; i++) {
-      if (i % 2 === 1) out += "```" + parts[i] + "```";
-      else out += extractMath(fixTablesBefore(parts[i]), math);
+    const lines = src.split("\n");
+    const segs = [];
+    let buf = [];
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (/^\s*```/.test(ln)) {
+        if (inFence) {
+          buf.push(ln);
+          segs.push({ code: true, text: buf.join("\n") });
+          buf = [];
+          inFence = false;
+        } else {
+          if (buf.length) {
+            segs.push({ code: false, text: buf.join("\n") });
+            buf = [];
+          }
+          buf.push(ln);
+          inFence = true;
+        }
+      } else {
+        buf.push(ln);
+      }
     }
+    if (buf.length) segs.push({ code: inFence, text: buf.join("\n") });
+    const out = segs.map((seg) => (seg.code ? seg.text : extractMath(fixTablesBefore(seg.text), math))).join("\n");
     html = m.render(out);
     if (math.length) {
       math.forEach(function (k, i) {
         html = html.split("@@COMIND_MATH_" + i + "@@").join(k);
       });
     }
-    if (window.DOMPurify) html = window.DOMPurify.sanitize(html);
+    if (window.DOMPurify) html = window.DOMPurify.sanitize(html, { ADD_ATTR: ["target", "rel"] });
     return html;
   }
   /* ── 旧正则渲染器（vendor 未加载时的兜底；行级块渲染，不支持表格）── */
@@ -1147,45 +1232,65 @@
     });
     div.appendChild(qb);
   }
-  function addBubble(role, html, rawText) {
-    const box = document.getElementById("ai-messages");
+  function buildBubbleEl(role, html, rawText) {
     const div = document.createElement("div");
     div.className = "ai-bubble " + role;
-    div.innerHTML = html;
+    const content = document.createElement("div");
+    content.className = "ai-bubble-content";
+    content.innerHTML = html;
+    div.appendChild(content);
     // 存原文（引用时用——比 innerText 干净，不混入按钮字样）
     if (rawText) div.dataset.rawText = rawText;
     // 微信式引用按钮：悬停气泡出现 ❝；若已在气泡内选中文字，则只引选中部分
     attachQuoteBtn(div, role);
+    return div;
+  }
+  function addBubble(role, html, rawText) {
+    const box = document.getElementById("ai-messages");
+    const div = buildBubbleEl(role, html, rawText);
     box.appendChild(div);
     // 用户翻历史时不抢滚动，只在贴底时跟随；非贴底时浮标提示有新内容
     autoScroll(box);
     updateJumpBtn(true);
     return div;
   }
+  function flushStreamRender() {
+    if (_deltaRaf) { cancelAnimationFrame(_deltaRaf); _deltaRaf = 0; }
+    if (!_currentBubble || !_streamRaw) return;
+    _currentBubble.dataset.rawText = _streamRaw;
+    const content = _currentBubble.querySelector(".ai-bubble-content") || _currentBubble;
+    content.innerHTML = renderMd(_streamRaw);
+    if (content === _currentBubble) attachQuoteBtn(_currentBubble, "assistant");
+    autoScroll();
+    updateJumpBtn(false);
+  }
   // 流结束/中断时把最后一个气泡用最终模式重渲染一次：
   // 流式阶段未闭合的代码围栏当时降级成纯文本，收尾必须恢复成正常的 markdown
   function finalizeLastBubble() {
+    flushStreamRender();
     const box = document.getElementById("ai-messages");
     if (!box) return;
     const all = box.querySelectorAll(".ai-bubble.assistant");
     const el = all[all.length - 1];
     if (!el) return;
-    const raw = el.getAttribute("data-raw");
+    const raw = el.dataset.rawText;
     if (!raw) return;
-    el.innerHTML = renderMd(raw, { final: true });
+    const content = el.querySelector(".ai-bubble-content") || el;
+    content.innerHTML = renderMd(raw, { final: true });
     attachQuoteBtn(el, "assistant");
   }
   function appendDelta(text) {
-    if (!_currentBubble) _currentBubble = addBubble("assistant", "");
-    const raw = (_currentBubble.getAttribute("data-raw") || "") + text;
-    _currentBubble.setAttribute("data-raw", raw);
-    _currentBubble.dataset.rawText = raw;   // 引用时取原文
-    _currentBubble.innerHTML = renderMd(raw);
-    attachQuoteBtn(_currentBubble, "assistant");  // 重渲染会去掉按钮，补回
-    autoScroll();
-    updateJumpBtn(false);
+    if (!_currentBubble) {
+      _currentBubble = addBubble("assistant", "");
+      _streamRaw = "";
+    }
+    _streamRaw += text || "";
+    if (!_deltaRaf) {
+      _deltaRaf = requestAnimationFrame(flushStreamRender);
+    }
   }
   function appendToolCall(name, args) {
+    flushStreamRender();
     const box = document.getElementById("ai-messages");
     const div = document.createElement("div");
     div.className = "ai-tool-call";
@@ -1196,6 +1301,7 @@
     autoScroll(box);
     updateJumpBtn(true);
     _currentBubble = null; // 工具调用后开启新气泡
+    _streamRaw = "";
   }
 
   /* ── 历史 ── */
@@ -1253,13 +1359,16 @@
     return out || (ql.length ? ql.map(chipHtml).join(" ") : "");
   }
   function loadHistory(force) {
+    const ep = _viewEpoch;
     fetch(api("history")).then((r) => r.json()).then((msgs) => {
+      if (ep !== _viewEpoch) return;
       const box = document.getElementById("ai-messages");
-      if (!msgs || !msgs.length) return;
+      if (!box || !msgs || !msgs.length) return;
       // 内容签名：磁盘历史一模一样就不重渲染。SSE 重连会触发 loadHistory(true)，
       // 过去直接 innerHTML="" 重建整块消息区 → 每建一条气泡就 scrollTop=底部，
       // 用户正在往上翻历史时被拽回最下面（本 bug 的根因之一）。
-      const sig = msgs.map((m) => m.role + "\u0001" + (m.text || "").length + "\u0001" + (m.quoted_list ? m.quoted_list.length : 0)).join("\u0002");
+      const sig = _currentBranch + "\u0000" + _currentSessionFile + "\u0000" +
+        msgs.map((m) => m.role + "\u0001" + (m.text || "").length).join("\u0002");
       if (box.dataset.histSig === sig && box.children.length > 0) return;
       // 非强制模式：已有内容就不动（避免和流式气泡重复）
       if (!force && box.children.length > 0) return;
@@ -1267,10 +1376,12 @@
       const prevTop = box.scrollTop;
       const wasBottom = _stickBottom && isNearBottom(box);
       if (force) box.innerHTML = "";
+      const frag = document.createDocumentFragment();
       msgs.forEach((m) => {
-        if (m.role === "user") addBubble("user", renderUserMsg(m.text));
-        else if (m.role === "assistant" && m.text) addBubble("assistant", renderMd(m.text, { final: true }), m.text);
+        if (m.role === "user") frag.appendChild(buildBubbleEl("user", renderUserMsg(m.text)));
+        else if (m.role === "assistant" && m.text) frag.appendChild(buildBubbleEl("assistant", renderMd(m.text, { final: true }), m.text));
       });
+      box.appendChild(frag);
       box.dataset.histSig = sig;
       if (wasBottom) {
         _stickBottom = true;
@@ -1313,12 +1424,7 @@
     const handle = currentAgentHandle();
     if (!handle) { toast(t("agentHandlePending")); return; }
     const tag = "@" + handle;
-    const done = () => toast(t("agentHandleCopied", { tag: tag }));
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(tag).then(done).catch(() => toast(tag));
-    } else {
-      toast(tag);
-    }
+    copyText(tag, t("agentHandleCopied", { tag: tag }));
   }
   /* 当前分支的活跃 session 收敛进前端状态。
      `_currentSessionFile` 为空时（刚新建会话 / 刚切分支）用后端已落定的活跃 session 回填，
@@ -1363,11 +1469,11 @@
     return branch ? branch.slice(0, 5) : t("rootAgent");
   }
   function pollTick() {
+    if (document.hidden) return;
     // SSE 健康检查：EventSource 断线（readyState≠OPEN）时浏览器自动重连可能
     // 很慢/失败（真机移动端省电模式常见），主动重建连接 + 补拉历史
     if (_es && _es.readyState !== 1) {
-      connectSSE();
-      recoverStreamState();
+      if (!connectSSE()) recoverStreamState();
     }
     fetch(api("agents")).then((r) => r.json()).then((list) => {
       const prevSnap = _agentsSnapshot;   // 先存旧快照：下面要拿它算"上一轮是否在跑"
@@ -1448,6 +1554,7 @@
     const ag = _agents.find((a) => (a.branch_uid || "") === (branch || ""));
     const hasHistory = ag && ag.has_history;
     const doSwitch = () => {
+      _viewEpoch++;
       _currentBranch = branch || "";
       _currentSessionFile = "";  // 新建/切换后等待 agents 刷新同步活跃会话
       loadSessionStats();  // 新分支可能是空会话，用量条也该立即归零/换新
@@ -1459,10 +1566,11 @@
       disconnectSSE();
       clearMessages();
       document.getElementById("ai-session-list").classList.add("hidden");
+      const rlist = document.getElementById("ai-rollback-list");
+      if (rlist) rlist.classList.add("hidden");
       loadAgentLabel();
       refreshAgents();
-      connectSSE();
-      recoverStreamState();
+      if (!connectSSE()) recoverStreamState();
     };
     if (hasHistory) {
       // 已交流过：reset 新开一轮（旧会话文件保留在历史列表）。
@@ -1555,10 +1663,12 @@
       recoverStreamState();
       return;
     }
+    const ep = ++_viewEpoch;
     fetch(api("switch", branch), {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_file: file }),
     }).then(() => {
+      if (ep !== _viewEpoch) return;
       _currentBranch = branch || "";  // 切 session 时同步分支上下文
       _currentSessionFile = file;     // 前端维护当前查看的 session
       loadSessionStats();             // 切 session：用量条跟当前分支走
@@ -1578,11 +1688,12 @@
       disconnectSSE();
       clearMessages();
       document.getElementById("ai-session-list").classList.add("hidden");
+      const rlist = document.getElementById("ai-rollback-list");
+      if (rlist) rlist.classList.add("hidden");
       loadAgentLabel();
       refreshAgents();
       loadHistory();
-      connectSSE();
-      recoverStreamState();  // 与目标 session 的实际 streaming 状态对齐
+      if (!connectSSE()) recoverStreamState();  // 与目标 session 的实际 streaming 状态对齐
     }).catch(() => {});
   }
 
@@ -1590,12 +1701,14 @@
   // dir=-1 上一个（更新的，历史列表更靠前）；dir=1 下一个（更旧的）
   // 历史列表 = /api/all_sessions，按最后对话时间倒序
   function stepSession(dir) {
+    const panel = document.getElementById("ai-panel");
+    if (!panel || panel.classList.contains("hidden")) return;
     fetch(apiQuery("all_sessions", { limit: 0 })).then((r) => r.json()).then((res) => {
       const items = res.items || [];
       if (!items || !items.length) return;
-      let idx = items.findIndex((it) => it.file === _currentSessionFile);
-      if (idx === -1) idx = dir === -1 ? 0 : -1; // 当前不在列表（异常）：上一个=最新一条
-      const target = items[idx + dir];
+      const idx = items.findIndex((it) => it.file === _currentSessionFile);
+      const nextIdx = idx === -1 ? 0 : idx + dir;
+      const target = items[nextIdx];
       if (!target) return; // 边界不循环，保持简单可预期
       switchSession(target.file, target.branch_uid || "", target.focus_uid || "", target.focus_uids || []);
     }).catch(() => {});
@@ -1676,9 +1789,11 @@
       body: JSON.stringify({ user_msg_idx: turn.user_msg_idx, branch_uid: _currentBranch }),
     }).then((r) => r.json()).then((res) => {
       if (!res.ok) { toast(t("rollbackFail", { err: res.error || "?" })); return; }
-      // 回滚成功：后端 session 已截断 + 脑图已恢复（SSE mindmap_update 已广播）
+      // 回滚成功：后端 session 已截断 + 脑图已恢复
+      _viewEpoch++;
+      setStreaming(false);
+      _chipUndo.length = 0;
       disconnectSSE();
-      const box = document.getElementById("ai-messages");
       clearMessages();
       // 回滚的那一轮如果引用了历史消息，把引用块也一并放回（可直接重发）
       if (res.quote && res.quote.text) setQuote(res.quote.role, res.quote.text);
@@ -1695,8 +1810,9 @@
       let rqMsg = isPlaceholderMsg(res.user_msg) ? "" : (res.user_msg || "");
       // 按 [引用N] 占位符顺序重建输入框：chip 存在则放 chip，否则丢弃占位符
       const refRe = /\[引用(\d+)\]/g;
-      let last = 0, m;
+      let last = 0, m, matchedRef = false;
       while ((m = refRe.exec(rqMsg)) !== null) {
+        matchedRef = true;
         if (m.index > last) {
           input.appendChild(document.createTextNode(rqMsg.slice(last, m.index)));
         }
@@ -1712,14 +1828,23 @@
         input.appendChild(document.createTextNode(rqMsg.slice(last)));
         placed = true;
       }
+      if (!matchedRef && rqList.length) {
+        for (let i = 0; i < rqList.length; i++) {
+          const q = rqList[i];
+          if (q && q.uid && rqExists[i]) {
+            insertQuoteChip(q.uid, q.text || "", q.note || "");
+            placed = true;
+          }
+        }
+      }
       if (placed) input.focus();
-      // 画布刷新：后端响应带回滚后完整树（kill 后 SSE 广播靠 EventSource
-      // 自动重连不可靠——重连晚于广播、旧 queue 已 unsub），直接应用最稳
-      if (res.tree) applyMapUpdate(res.tree, res.stats);
-      loadHistory();      // 截断后的历史
+      if (typeof res.ver === "number") window.__comindMapVer = res.ver;
+      // 画布刷新：silent=true 不提前插气泡，避免短路随后的 loadHistory(true)
+      if (res.tree) applyMapUpdate(res.tree, res.stats, true);
+      loadHistory(true);  // 截断后的历史
+      loadSessionStats();
       refreshAgents();    // 更新 label / 活跃 session
-      connectSSE();
-      recoverStreamState();
+      if (!connectSSE()) recoverStreamState();
       // 成功提示极简：正常只弹「撤销成功」；异常情况最多追加一条关键信息
       toast(t("rollbackDone"));
       const skipped = res.skipped || [];
@@ -1766,14 +1891,15 @@
     return collectInputMessage().quotes;
   }
   function sendMessage() {
-    if (_streaming) return;
+    if (_streaming || _sending) return;
     const { text: msg, quotes } = collectInputMessage();
     if (!msg && !quotes.length) return;
+    _sending = true;
+    _chipUndo.length = 0;
     const input = document.getElementById("ai-input");
     input.innerHTML = "";
     // 气泡显示也按用户原顺序：把 [引用N] 占位符还原成 chip 样式
     let shown = "";
-    let refIdx = 0;
     const parts = msg.split(/\[引用(\d+)\]/g);
     for (let i = 0; i < parts.length; i++) {
       if (i % 2 === 0) {
@@ -1789,29 +1915,33 @@
     const quoteHtml = quote ? msgQuoteHtml(quote.role, quote.text) : "";
     addBubble("user", quoteHtml + (shown || (quotes.length ? '📎<span style="opacity:.75">' + esc(quotes[0].text.slice(0, 15)) + "…</span>" : "")));
     clearQuote();   // 引用只跟随一次发送
+    setStreaming(true);
     const context = quotes.length ? { quoted_nodes: quotes } : null;
     syncMap().then(() => {
       // 确保 SSE 接收通道已建立且连接打开：switchSession/restoreBranch 是异步流程，
       // connectSSE 可能在 .then 里延迟执行；且 EventSource 断线后对象仍在
       // （readyState≠OPEN）——用户发消息时若连接未就绪，回复会静默丢失
       if (!_es || _es.readyState !== 1) connectSSE();
-      fetch(api("prompt"), {
+      return fetch(api("prompt"), {
         method: "POST", headers: { "Content-Type": "application/json", "X-Lang": lang() },
         body: JSON.stringify({ message: msg || t("nodeAssistFallback"), context, quote, branch_uid: _currentBranch }),
       }).then((r) => {
+        _sending = false;
         if (!r.ok) {
           return r.text().then((text) => {
             addBubble("assistant", "[Error] " + esc(text || r.statusText));
             setStreaming(false);
           });
         }
-      }).catch((err) => {
-        addBubble("assistant", "[Error] " + esc(err && err.message ? err.message : "Request failed"));
-        setStreaming(false);
       });
+    }).catch((err) => {
+      _sending = false;
+      addBubble("assistant", "[Error] " + esc(err && err.message ? err.message : "Request failed"));
+      setStreaming(false);
     });
   }
   function abortChat() {
+    _sending = false;
     // 秒停：立即恢复 UI（清思考小窗、恢复发送按钮），不显示「停止中」
     // 后端 abort 在后台处理（pi 快速停止，超时强制 kill）
     setStreaming(false);
@@ -1823,6 +1953,7 @@
     const isUndo = (e.ctrlKey || e.metaKey) && !e.shiftKey &&
       (e.key === "z" || e.key === "Z" || e.code === "KeyZ");
     if (isUndo && undoQuoteChip()) { e.preventDefault(); return; }
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); return; }
     // Esc 由 installEscBackToCanvas 的 document 级监听统一处理（焦点不在输入框时也要生效）
   }
@@ -1865,11 +1996,13 @@
       if (!isEsc) return;
       const panel = document.getElementById("ai-panel");
       if (!panel || panel.classList.contains("hidden")) return;
-      const tag = (e.target.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "textarea") {
-        // 输入框里：有未发送的消息引用先取消引用，否则交给文本域自己处理 Esc
-        if (_pendingQuote) { e.preventDefault(); e.stopPropagation(); clearQuote(); }
-        return;
+      const inChatInput = e.target && e.target.closest && e.target.closest("#ai-input");
+      if (inChatInput) {
+        // AI 输入框里：首按 Esc 先取消未发送的消息引用，再按回到画布
+        if (_pendingQuote) { e.preventDefault(); e.stopPropagation(); clearQuote(); return; }
+      } else {
+        const tag = (e.target.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "textarea") return;
       }
       const ae = document.activeElement;
       // 正在双击编辑节点文字时不抢
@@ -2148,18 +2281,18 @@
 
   /* ── 模型设置（key 管理）── */
   const KEY_PROVIDERS = [
-    { id: "deepseek", name: "🔵 DeepSeek", placeholder: t("pasteKey") },
-    { id: "moonshotai-cn", name: "🟣 Moonshot (Kimi)", placeholder: t("pasteKey") },
+    { id: "deepseek", name: "🔵 DeepSeek", placeholder: "" },
+    { id: "moonshotai-cn", name: "🟣 Moonshot (Kimi)", placeholder: "" },
     { id: "anthropic", name: "🟠 Anthropic (Claude)", placeholder: "sk-ant-…" },
     { id: "openai", name: "🟢 OpenAI", placeholder: "sk-…" },
     { id: "google", name: "🔴 Google (Gemini)", placeholder: "AI…" },
     { id: "xai", name: "⚡ xAI (Grok)", placeholder: "xai-…" },
     { id: "openrouter", name: "🌐 OpenRouter", placeholder: "sk-or-…" },
-    { id: "mistral", name: "🔷 Mistral", placeholder: t("pasteKey") },
+    { id: "mistral", name: "🔷 Mistral", placeholder: "" },
     { id: "groq", name: "🟡 Groq", placeholder: "gsk_…" },
-    { id: "fireworks", name: "🔥 Fireworks", placeholder: t("pasteKey") },
-    { id: "together", name: "🤝 Together AI", placeholder: t("pasteKey") },
-    { id: "kimi-coding", name: "🌙 Kimi for Coding", placeholder: t("pasteKey") },
+    { id: "fireworks", name: "🔥 Fireworks", placeholder: "" },
+    { id: "together", name: "🤝 Together AI", placeholder: "" },
+    { id: "kimi-coding", name: "🌙 Kimi for Coding", placeholder: "" },
     { id: "awsomeai", name: "🚀 AwesomeAI (Claude)", placeholder: "sk-…" },
     { id: "ark", name: "🗻 方舟 Ark (Agent Plan)", placeholder: "ark-…" },
   ];
@@ -2208,7 +2341,7 @@
           '<div class="ai-key-head"><span>' + p.name + "</span>" +
           '<span class="ai-key-badge' + (ok ? " on" : "") + '">' + (ok ? t("configured") : t("notConfigured")) + "</span></div>" +
           '<div class="ai-key-body">' +
-          '<div class="ai-key-line"><input type="password" class="ai-key-input" placeholder="' + p.placeholder +
+          '<div class="ai-key-line"><input type="password" class="ai-key-input" placeholder="' + (p.placeholder || t("pasteKey")) +
           '" data-provider="' + p.id + '" autocomplete="off" spellcheck="false">' +
           '<button type="button" class="ai-key-eye" data-provider="' + p.id + '" title="' + t("showHide") + '">👁</button></div>' +
           '<div class="ai-key-actions">' +
@@ -2258,6 +2391,7 @@
       if (!r.ok) return r.json().then((d) => { throw new Error((d && d.detail) || t("saveFailed")); });
       toast(isClear ? t("clearedKey", { name: name.name || prov }) : t("savedKey"));
       openSettings(); // 刷新状态徽章
+      loadModels();   // 同步刷新工具栏 Provider/Model 下拉列表
     }).catch((err) => toast(t("saveFailed") + ": " + (err && err.message ? err.message : "")));
   }
 
@@ -2470,10 +2604,15 @@
   }
   function loadSessionStats() {
     if (!document.getElementById("ai-stats")) return;
-    fetch(api("stats")).then((r) => r.json()).then(renderStats).catch(() => {});
+    const ep = _viewEpoch;
+    fetch(api("stats")).then((r) => r.json()).then((d) => {
+      if (ep === _viewEpoch) renderStats(d);
+    }).catch(() => {});
     // 整图汇总不带 branch（后端按 map 累加所有分支）
     fetch("/api/chat/" + encodeURIComponent(mapKey()) + "/stats_map")
-      .then((r) => r.json()).then(renderMapStats).catch(() => {});
+      .then((r) => r.json()).then((d) => {
+        if (ep === _viewEpoch) renderMapStats(d);
+      }).catch(() => {});
   }
   function loadThinkingLevels(currentLevel) {
     const sel = document.getElementById("ai-thinking");
@@ -2653,8 +2792,16 @@
   function rebuildForLang() {
     _lang = null; // 清缓存，下次 lang() 重新从 localStorage 读
     const wasOpen = !document.getElementById("ai-panel")?.classList.contains("hidden");
-    // 断开 SSE、销毁旧 DOM
+    // 断开 SSE/轮询/浮标并销毁旧 DOM
+    _viewEpoch++;
     disconnectSSE();
+    stopPolling();
+    hideSelBtn();
+    hideThinking();
+    _currentBubble = null;
+    _streamRaw = "";
+    _streaming = false;
+    _sending = false;
     const oldPanel = document.getElementById("ai-panel");
     const oldFab = document.getElementById("ai-fab");
     const oldToast = document.getElementById("ai-toast");
@@ -2724,18 +2871,39 @@
     };
   }
   let _nodeMenuEl = null;
+  let _nodeMenuBindTimer = 0;
   function closeNodeMenu() {
+    if (_nodeMenuBindTimer) { clearTimeout(_nodeMenuBindTimer); _nodeMenuBindTimer = 0; }
     if (_nodeMenuEl) { _nodeMenuEl.remove(); _nodeMenuEl = null; }
     document.removeEventListener("click", closeNodeMenu, true);
     document.removeEventListener("keydown", onNodeMenuKey, true);
   }
   function onNodeMenuKey(e) { if (e.key === "Escape") closeNodeMenu(); }
+  function fallbackCopyText(text) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return !!ok;
+    } catch (_) {
+      return false;
+    }
+  }
   function copyText(text, okMsg) {
     if (!text) return;
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => toast(okMsg)).catch(() => toast(text));
+      navigator.clipboard.writeText(text).then(() => toast(okMsg || text)).catch(() => {
+        toast(fallbackCopyText(text) ? (okMsg || text) : text);
+      });
     } else {
-      toast(text);
+      toast(fallbackCopyText(text) ? (okMsg || text) : text);
     }
   }
   function showNodeMenu(x, y, refs) {
@@ -2760,10 +2928,12 @@
     });
     document.body.appendChild(el);
     const r = el.getBoundingClientRect();
-    el.style.left = Math.min(x, window.innerWidth - r.width - 8) + "px";
-    el.style.top = Math.min(y, window.innerHeight - r.height - 8) + "px";
+    el.style.left = Math.max(8, Math.min(x, window.innerWidth - r.width - 8)) + "px";
+    el.style.top = Math.max(8, Math.min(y, window.innerHeight - r.height - 8)) + "px";
     _nodeMenuEl = el;
-    setTimeout(() => {
+    _nodeMenuBindTimer = setTimeout(() => {
+      _nodeMenuBindTimer = 0;
+      if (_nodeMenuEl !== el) return;
       document.addEventListener("click", closeNodeMenu, true);
       document.addEventListener("keydown", onNodeMenuKey, true);
     }, 0);
@@ -2794,13 +2964,20 @@
       closeNodeMenu();
     }
 
+    function clearInjectedMenuItems() {
+      const menu = document.querySelector(".contextmenuContainer");
+      if (!menu) return;
+      menu.querySelectorAll(".comind-copy-item").forEach((n) => n.remove());
+    }
+
     // 把三项插到 CoMind 原生右键菜单**最前面**（带分隔线），样式沿用它的 .item
     function injectIntoNativeMenu(refs) {
       // 注意：.contextmenuContainer 是 position:fixed —— offsetParent 恒为 null，
       // 不能拿它判断可见性（踩过）。v-if 控制渲染，查到就算存在。
       const menu = document.querySelector(".contextmenuContainer");
       if (!menu) return false;
-      if (menu.querySelector(".comind-copy-item")) return true;   // 已注入过
+      // 每次右键都先清掉旧节点注入项，避免连续右键不同节点时复用到上一节点的复制文本
+      menu.querySelectorAll(".comind-copy-item").forEach((n) => n.remove());
       const anchor = menu.querySelector(".item") || null;
       // Contextmenu.vue 用的是 <style scoped>：构建后所有规则都带 [data-v-xxxx] 属性选择器
       // （如 .contextmenuContainer .item[data-v-06d71531]）。动态插入的元素没有这个属性 →
@@ -2841,6 +3018,11 @@
       frag.appendChild(line);
       if (anchor && anchor.parentNode === menu) menu.insertBefore(frag, anchor);
       else menu.appendChild(frag);
+      // 追加约 87px 后可能超出视口底部，重新夹紧 top
+      const mr = menu.getBoundingClientRect();
+      if (mr.bottom > window.innerHeight - 8) {
+        menu.style.top = Math.max(8, window.innerHeight - mr.height - 8) + "px";
+      }
       return true;
     }
 
@@ -2850,7 +3032,12 @@
 
     document.addEventListener("contextmenu", (e) => {
       const el = e.target && e.target.closest ? e.target.closest(".smm-node") : null;
-      if (!el) return;               // 空白处：完全不插手
+      if (!el) {
+        // 空白画布右键：清理上次节点菜单残留的复制项
+        clearInjectedMenuItems();
+        setTimeout(clearInjectedMenuItems, 60);
+        return;
+      }
       const node = resolveNode(e);
       if (!node) {
         console.warn("[comind] 右键在节点上但未能定位节点实例");
@@ -2861,7 +3048,7 @@
       // 等 Vue 把原菜单渲染出来再追加（同一帧太早）
       setTimeout(() => {
         if (injectIntoNativeMenu(refs)) return;
-        // 兵底：原菜单没出现（其他宿主/版本）才用自带菜单
+        // 兜底：原菜单没出现（其他宿主/版本）才用自带菜单
         const now = Date.now();
         if (now - lastAt < 60) return;
         lastAt = now;
@@ -2871,18 +3058,24 @@
   }
 
   function init(mindMap) {
+    if (document.getElementById("ai-fab")) return;
     _mindMap = mindMap;
     installShortcutGuard(mindMap);
     installReservedPadding(mindMap);
     installCenterWithPanel(mindMap);
     installEscBackToCanvas(mindMap);
     installNodeContextMenu(mindMap);
-    if (document.getElementById("ai-fab")) return;
     createDOM();
+    // 预拉一次 agents，确保未打开面板前右键节点也能拿到 @handle
+    refreshAgents();
     // 暴露给顶栏 AI 按钮（ToolbarNodeBtnList.vue aiAssist）
     window.__aiAssist = nodeAssist;
     // 语言切换时重建面板
     if (window.$bus) window.$bus.$on("lang_change", rebuildForLang);
+    window.addEventListener("pagehide", () => {
+      disconnectSSE();
+      stopPolling();
+    });
     // 恢复面板开关状态（服务端持久化；流式状态由后端事件重放恢复）
     fetch(api("panel")).then((r) => r.json()).then((d) => {
       if (d.open) togglePanel();
@@ -2920,8 +3113,9 @@
         stepSession(1);
         return;
       }
-      // Ctrl+J：当前节点求助
-      if ((e.ctrlKey || e.metaKey) && (e.key === "j" || e.key === "J")) {
+      // Ctrl+J：当前节点求助（不抢 Ctrl+Shift+J Chrome DevTools）
+      const isJ = e.key === "j" || e.key === "J" || e.code === "KeyJ";
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && isJ) {
         const tag = (e.target.tagName || "").toLowerCase();
         if (tag === "input" || tag === "textarea") return;
         e.preventDefault();

@@ -258,7 +258,7 @@
 .ai-send:hover { background: #66b1ff; }
 .ai-abort { background: #f56c6c; }
 .ai-abort:hover { background: #f78989; }
-.hidden { display: none !important; }
+.ai-panel .hidden, .ai-panel.hidden, .ai-fab.hidden { display: none !important; }
 
 /* ── resize handle（右下角）── */
 .ai-resize {
@@ -481,11 +481,10 @@
   max-width: 58%; z-index: 1;
 }
 .ai-agent-label {
-  position: absolute; left: 50%; transform: translateX(-50%);
   font-size: 11px; color: #409eff; background: #ecf5ff;
   border-radius: 8px; padding: 1px 8px;
   max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  cursor: pointer; flex: none; z-index: 1;
+  cursor: pointer; flex: 0 1 auto; min-width: 0;
 }
 .ai-agent-label.is-branch { color: #e6a23c; background: #fdf6ec; }
 

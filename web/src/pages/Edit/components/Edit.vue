@@ -238,6 +238,14 @@ export default {
     window.addEventListener('resize', this.handleResize)
   },
   beforeDestroy() {
+    if (this._ensureVisibleTimer) {
+      clearTimeout(this._ensureVisibleTimer)
+      this._ensureVisibleTimer = null
+    }
+    if (this._ensureVisibleCheck && this.mindMap) {
+      this.mindMap.off('node_tree_render_end', this._ensureVisibleCheck)
+      this._ensureVisibleCheck = null
+    }
     this.$bus.$off('execCommand', this.execCommand)
     this.$bus.$off('paddingChange', this.onPaddingChange)
     this.$bus.$off('export', this.export)
@@ -287,10 +295,20 @@ export default {
     // 缩放条还显示旧值（比如 20%）。首帧渲染后检查是否有任一节点可见，全都不
     // 可见就 fit 到当前窗口：既修掉空白，又不会打扰「上次正聚焦在某分支」的情况。
     ensureVisibleOnFirstRender() {
+      if (!this.mindMapData || !this.mindMapData.view) return
       let checked = false
+      const cleanup = () => {
+        if (this._ensureVisibleTimer) {
+          clearTimeout(this._ensureVisibleTimer)
+          this._ensureVisibleTimer = null
+        }
+        if (this.mindMap) {
+          this.mindMap.off('node_tree_render_end', check)
+        }
+        this._ensureVisibleCheck = null
+      }
       const check = () => {
-        if (checked) return
-        checked = true
+        if (checked || this._isDestroyed || !this.mindMap) return
         const container = this.$refs.mindMapContainer
         if (!container) return
         const box = container.getBoundingClientRect()
@@ -302,10 +320,12 @@ export default {
           nodes = []
         }
         if (!nodes.length) return
+        let hasMeasuredNode = false
         let visible = false
         for (let i = 0; i < nodes.length; i++) {
           const rect = nodes[i].getBoundingClientRect()
           if (!rect.width && !rect.height) continue
+          hasMeasuredNode = true
           if (
             rect.right > box.left &&
             rect.left < box.right &&
@@ -316,11 +336,19 @@ export default {
             break
           }
         }
+        if (!hasMeasuredNode) return
+        checked = true
+        cleanup()
         if (!visible) this.mindMap.view.fit()
       }
+      this._ensureVisibleCheck = check
       this.mindMap.on('node_tree_render_end', check)
       // 兜底：渲染事件万一在绑定之前就已经发过，下一帧再判一次
-      this.$nextTick(() => setTimeout(check, 300))
+      this.$nextTick(() => {
+        if (!this._isDestroyed && !checked) {
+          this._ensureVisibleTimer = setTimeout(check, 300)
+        }
+      })
     },
 
     // 显示loading
