@@ -36,16 +36,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+if __package__:
+    from . import _mcp_common as common
+else:
+    import _mcp_common as common
+
 API_BASE = (
     os.environ.get("SMM_API_BASE")
     or "http://127.0.0.1:" + (os.environ.get("SMM_PORT") or "8789")
 ).rstrip("/")
-TIMEOUT = float(os.environ.get("COMIND_MCP_TIMEOUT", "120"))
+TIMEOUT = common.env_float("COMIND_MCP_TIMEOUT", 120.0)
 SERVER_NAME = "comind"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 
-# 支持的协议版本（新→旧）；initialize 时优先回显客户端请求的版本
-PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+def _opener_for(url: str):
+    """本机地址直连：绕过 HTTP(S)_PROXY（Clash/公司代理会把 127.0.0.1 也转发走导致连不上）。"""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
 
 
 # ─── HTTP 转发（到 comind 服务）────────────────────────────────────────────────
@@ -57,7 +67,7 @@ def _http(method: str, path: str, body: dict | None = None, timeout: float | Non
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(API_BASE + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout or TIMEOUT) as resp:
+        with _opener_for(API_BASE).open(req, timeout=timeout or TIMEOUT) as resp:
             return resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:1200]
@@ -75,11 +85,7 @@ def _q(**kw) -> str:
 
 
 # ─── 工具实现 ────────────────────────────────────────────────────────────────
-def _need(args: dict, key: str) -> str | None:
-    val = (args or {}).get(key)
-    if val is None or str(val).strip() == "":
-        return None
-    return str(val).strip()
+_need = common.need_str
 
 
 def tool_list_maps(args: dict) -> str:
@@ -171,8 +177,8 @@ def tool_ask_agent(args: dict) -> str:
     except (TypeError, ValueError):
         wait = 300.0
     wait = max(30.0, min(wait, 1800.0))
-    branch = (args.get("branch_uid") or "").strip()
-    handle = (args.get("handle") or "").strip().lstrip("@")
+    branch = _need(args, "branch_uid") or ""
+    handle = (_need(args, "handle") or "").lstrip("@")
     if handle and not branch:
         resolved = _http("GET", "/api/agent/resolve" + _q(map_key=mk, handle=handle))
         try:
@@ -216,8 +222,8 @@ def tool_agent_history(args: dict) -> str:
         "/api/agent/history"
         + _q(
             map_key=mk,
-            handle=(args.get("handle") or "").strip(),
-            branch=(args.get("branch_uid") or "").strip(),
+            handle=_need(args, "handle") or "",
+            branch=_need(args, "branch_uid") or "",
             limit=args.get("limit") or 30,
         ),
     )
@@ -369,128 +375,86 @@ INSTRUCTIONS = (
 )
 
 
-# ─── JSON-RPC ────────────────────────────────────────────────────────────────
-def _result(req_id, result):
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
-
-
-def _error(req_id, code, message):
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+# ─── JSON-RPC（公共逻辑在 _mcp_common）──────────────────────────────────────
+_rpc_error = common.rpc_error
 
 
 def handle(req: dict) -> dict | None:
-    method = req.get("method") or ""
-    req_id = req.get("id")
-    params = req.get("params") or {}
-
-    # 通知（无 id）一律不回包
-    if req_id is None and method.startswith("notifications/"):
-        return None
-
-    if method == "initialize":
-        # 回显客户端的协议版本，最大化兼容（不同客户端支持的版本不一）
-        ver = params.get("protocolVersion") or PROTOCOL_VERSIONS[0]
-        return _result(req_id, {
-            "protocolVersion": ver,
-            "capabilities": {
-                "tools": {"listChanged": False},
-                "resources": {"listChanged": False, "subscribe": False},
-                "prompts": {"listChanged": False},
-            },
-            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": INSTRUCTIONS,
-        })
-    if method == "ping":
-        return _result(req_id, {})
-    if method == "tools/list":
-        return _result(req_id, {"tools": _tools()})
-    if method == "tools/call":
-        name = params.get("name") or ""
-        args = params.get("arguments") or {}
-        fn = HANDLERS.get(name)
-        if fn is None:
-            return _error(req_id, -32602, "未知工具：%s" % name)
-        text = fn(args if isinstance(args, dict) else {})
-        is_error = False
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict) and parsed.get("error"):
-                is_error = True
-        except Exception:
-            pass
-        return _result(req_id, {"content": [{"type": "text", "text": text}], "isError": is_error})
-    # 空能力集：客户端探测这些方法时给合法空结果，而不是报错
-    if method == "resources/list":
-        return _result(req_id, {"resources": []})
-    if method == "resources/templates/list":
-        return _result(req_id, {"resourceTemplates": []})
-    if method == "prompts/list":
-        return _result(req_id, {"prompts": []})
-    if method == "completion/complete":
-        return _result(req_id, {"completion": {"values": [], "hasMore": False}})
-    if method == "logging/setLevel":
-        return _result(req_id, {})
-    if method.startswith("notifications/"):
-        return None
-    if req_id is None:
-        return None
-    return _error(req_id, -32601, "不支持的方法：%s" % method)
+    return common.handle_request(
+        req,
+        server_name=SERVER_NAME,
+        server_version=SERVER_VERSION,
+        instructions=INSTRUCTIONS,
+        tools=_tools,
+        handlers=HANDLERS,
+        capabilities={
+            "tools": {"listChanged": False},
+            "resources": {"listChanged": False, "subscribe": False},
+            "prompts": {"listChanged": False},
+        },
+    )
 
 
 def _dispatch(payload):
-    """处理单条或批量 JSON-RPC；返回 (响应体, 是否通知)。"""
-    if isinstance(payload, list):
-        out = [r for r in (handle(p) for p in payload if isinstance(p, dict)) if r is not None]
-        return (out if out else None), (not out)
-    resp = handle(payload)
-    return resp, resp is None
+    return common.dispatch(payload, handle)
 
 
 # ─── 传输 1：stdio ───────────────────────────────────────────────────────────
 def run_stdio() -> int:
-    out = sys.stdout
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
-            out.write(json.dumps(_error(None, -32700, "JSON 解析失败")) + "\n")
-            out.flush()
-            continue
-        try:
-            resp, _ = _dispatch(req)
-        except Exception as exc:  # 绝不让异常打断 stdio 循环
-            rid = req.get("id") if isinstance(req, dict) else None
-            resp = _error(rid, -32603, "服务器内部错误：%s" % exc)
-        if resp is not None:
-            out.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out.flush()
-    return 0
+    return common.run_stdio(handle)
 
 
 # ─── 传输 2：Streamable HTTP ─────────────────────────────────────────────────
-def run_http(host: str, port: int, token: str | None) -> int:
+MAX_BODY_BYTES = 4 * 1024 * 1024      # 单个请求体上限（防 OOM）
+HTTP_SOCKET_TIMEOUT = 30.0            # 单连接读超时（防慢连接占满线程）
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
+
+
+def _is_loopback_bind(host: str) -> bool:
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def _host_only(host_header: str) -> str:
+    """从 Host 头里取主机名（去端口，兼容 [::1]:8799）。"""
+    h = (host_header or "").strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end > 0 else h
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+
+def _build_http_server(host: str, port: int, token: str | None, cors_origins: tuple[str, ...] = ()):
+    """构造带本地防线与 Bearer 校验的 Streamable HTTP server 实例（便于运行与单测）。"""
+    import hmac
     import uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    allowed_hosts = set(h.strip("[]") for h in _LOOPBACK_HOSTS)
+    if host and not _is_loopback_bind(host) and host not in ("0.0.0.0", "::"):
+        allowed_hosts.add(host.lower())
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "%s-mcp/%s" % (SERVER_NAME, SERVER_VERSION)
+        timeout = HTTP_SOCKET_TIMEOUT
 
         def log_message(self, fmt, *args):
             sys.stderr.write("[comind-mcp] " + (fmt % args) + "\n")
 
         # —— 基础设施 ——
         def _cors(self):
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers",
-                             "content-type, authorization, mcp-session-id, mcp-protocol-version, accept")
-            self.send_header("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
-            self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+            origin = self.headers.get("Origin") or ""
+            # 默认不开 CORS（浏览器页面不该能直接调本 server）；仅回显显式允许的来源
+            if origin and (origin in cors_origins or "*" in cors_origins):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers",
+                                 "content-type, authorization, mcp-session-id, mcp-protocol-version, accept")
+                self.send_header("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
+                self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
-        def _body(self, code: int, payload, extra: dict | None = None, ctype="application/json"):
+        def _body(self, code: int, payload, extra: dict | None = None, ctype="application/json",
+                  close: bool = False):
             if payload is None:
                 body = b""
             elif isinstance(payload, str):
@@ -501,6 +465,9 @@ def run_http(host: str, port: int, token: str | None) -> int:
             self._cors()
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -510,51 +477,81 @@ def run_http(host: str, port: int, token: str | None) -> int:
         def _path_ok(self) -> bool:
             return urllib.parse.urlparse(self.path).path in ("/mcp", "/mcp/")
 
-        def _authorized(self) -> bool:
+        def _token_ok(self) -> bool:
             if not token:
                 return True
-            got = self.headers.get("Authorization") or ""
-            return got.strip() == "Bearer " + token
+            got = (self.headers.get("Authorization") or "").strip()
+            scheme, _, cred = got.partition(" ")
+            if scheme.lower() != "bearer":
+                return False
+            return hmac.compare_digest(cred.strip().encode("utf-8"), token.encode("utf-8"))
+
+        def _origin_host_ok(self) -> bool:
+            """防 DNS rebinding / 跨站调用：无 token 时必须是本机 Host；带 Origin 时必须本机或显式允许。"""
+            origin = self.headers.get("Origin")
+            if origin:
+                if origin in cors_origins or "*" in cors_origins:
+                    return True
+                o_host = _host_only(urllib.parse.urlparse(origin).netloc)
+                if o_host not in allowed_hosts and not (token and self._token_ok()):
+                    return False
+            if not token:
+                if _host_only(self.headers.get("Host") or "") not in allowed_hosts:
+                    return False
+            return True
+
+        def _gate(self) -> bool:
+            """统一前置检查（所有方法）：路径 → Origin/Host → 认证。通过返回 True。"""
+            if not self._path_ok():
+                self._body(404, {"error": "not found"})
+                return False
+            if not self._origin_host_ok():
+                self._body(403, _rpc_error(None, -32002, "禁止的 Origin/Host"))
+                return False
+            if not self._token_ok():
+                self._body(401, _rpc_error(None, -32001, "需要 Authorization: Bearer <token>"))
+                return False
+            return True
 
         # —— 方法 ——
         def do_OPTIONS(self):
             self._body(204, None)
 
         def do_GET(self):
-            if not self._path_ok():
-                return self._body(404, {"error": "not found"})
+            if not self._gate():
+                return
             # 本 server 不主动推送消息：告知客户端只支持 POST
             self._body(405, {"error": "method not allowed", "hint": "POST JSON-RPC to this endpoint"},
                        extra={"Allow": "POST, DELETE, OPTIONS"})
 
         def do_DELETE(self):
-            if not self._path_ok():
-                return self._body(404, {"error": "not found"})
+            if not self._gate():
+                return
             self._body(200, {})   # 会话终止：无状态，直接成功
 
         def do_POST(self):
-            if not self._path_ok():
-                return self._body(404, {"error": "not found"})
-            if not self._authorized():
-                return self._body(401, _error(None, -32001, "需要 Authorization: Bearer <token>"))
+            if not self._gate():
+                return
+            if (self.headers.get("Transfer-Encoding") or "").lower() not in ("", "identity"):
+                return self._body(411, _rpc_error(None, -32600, "不支持 chunked，请带 Content-Length"), close=True)
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                length = 0
+                return self._body(400, _rpc_error(None, -32600, "Content-Length 非法"), close=True)
+            if length < 0:
+                return self._body(400, _rpc_error(None, -32600, "Content-Length 非法"), close=True)
+            if length > MAX_BODY_BYTES:
+                return self._body(413, _rpc_error(None, -32600, "请求体过大（上限 %d 字节）" % MAX_BODY_BYTES),
+                                  close=True)
             raw = self.rfile.read(length) if length else b""
             try:
                 payload = json.loads(raw.decode("utf-8") or "null")
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                return self._body(400, _error(None, -32700, "JSON 解析失败：%s" % exc))
+                return self._body(400, _rpc_error(None, -32700, "JSON 解析失败：%s" % exc))
             if payload is None:
-                return self._body(400, _error(None, -32600, "空的 JSON-RPC 请求"))
+                return self._body(400, _rpc_error(None, -32600, "空的 JSON-RPC 请求"))
 
-            try:
-                resp, is_notification = _dispatch(payload)
-            except Exception as exc:
-                rid = payload.get("id") if isinstance(payload, dict) else None
-                resp, is_notification = _error(rid, -32603, "服务器内部错误：%s" % exc), False
-
+            resp, is_notification = _dispatch(payload)
             if is_notification or resp is None:
                 return self._body(202, None)
 
@@ -566,15 +563,30 @@ def run_http(host: str, port: int, token: str | None) -> int:
             accept = self.headers.get("Accept") or ""
             if "text/event-stream" in accept:
                 data = json.dumps(resp, ensure_ascii=False)
+                extra["Cache-Control"] = "no-cache"
                 return self._body(200, "event: message\ndata: %s\n\n" % data, extra=extra,
                                   ctype="text/event-stream")
             self._body(200, resp, extra=extra)
 
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
+    return srv
+
+
+def run_http(host: str, port: int, token: str | None, cors_origins: tuple[str, ...] = ()) -> int:
+    if not token and not _is_loopback_bind(host) and not common.env_flag("COMIND_MCP_ALLOW_NO_TOKEN"):
+        sys.stderr.write(
+            "[comind-mcp] 拒绝启动：监听非本机地址 %s 时必须设置 --token（或 COMIND_MCP_TOKEN）。\n"
+            "              确需无认证请显式设置 COMIND_MCP_ALLOW_NO_TOKEN=1。\n" % host
+        )
+        return 2
+
+    srv = _build_http_server(host, port, token, cors_origins)
     sys.stderr.write("[comind-mcp] HTTP 传输已启动：http://%s:%d/mcp  (转发到 %s)\n" % (host, port, API_BASE))
     if token:
         sys.stderr.write("[comind-mcp] 已启用 Bearer token 认证\n")
+    elif not _is_loopback_bind(host):
+        sys.stderr.write("[comind-mcp] ⚠️ 非本机监听且未启用 token（COMIND_MCP_ALLOW_NO_TOKEN=1）——任何能连上的人都能读图/派活\n")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -594,12 +606,14 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1", help="HTTP 监听地址（默认 127.0.0.1）")
     ap.add_argument("--port", type=int, default=8799, help="HTTP 监听端口（默认 8799）")
     ap.add_argument("--token", default=os.environ.get("COMIND_MCP_TOKEN") or "",
-                    help="HTTP 传输的 Bearer token；不设则不校验（仅建议监听 127.0.0.1 时使用）")
+                    help="HTTP 传输的 Bearer token；非本机监听时必须设置")
+    ap.add_argument("--cors-origin", action="append", default=[],
+                    help="允许跨域调用的浏览器来源（可重复）；默认不开放 CORS")
     ap.add_argument("--version", action="version", version="%(prog)s " + SERVER_VERSION)
     args = ap.parse_args()
 
     if args.transport == "http":
-        return run_http(args.host, args.port, args.token.strip() or None)
+        return run_http(args.host, args.port, args.token.strip() or None, tuple(args.cors_origin))
     return run_stdio()
 
 

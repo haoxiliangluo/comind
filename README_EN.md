@@ -44,13 +44,12 @@ Double-click `Stop CoMind.cmd` to stop. If SmartScreen warns about an unsigned a
 
 ```powershell
 cd comind-<version>-windows-x86_64-dev
-.\windows\install.cmd        # first install or rebuild dependencies
-.\windows\start.cmd          # start CoMind
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1   # first install or rebuild dependencies
+powershell -ExecutionPolicy Bypass -File .\windows\start.ps1     # start CoMind
 ```
 
-Daily commands: `windows\start.cmd` / `windows\stop.cmd` / `windows\status.cmd` / `windows\test.cmd`; autostart after login via `windows\service-install.cmd` (remove with `windows\service-uninstall.cmd`).
+Daily commands: `windows\start.ps1` / `windows\stop.ps1`; autostart after login via `windows\install-autostart.ps1` (remove with `-Remove`).
 
-> Full usage notes: [WINDOWS_QUICKSTART.md](windows/WINDOWS_QUICKSTART.md).
 
 ## Architecture
 
@@ -116,13 +115,32 @@ pytest                      # mind map diff/apply/ops + pi workflow
 powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 ```
 
-You can also double-click [install.cmd](windows/install.cmd) or run [update.cmd](windows/update.cmd). On Windows, the script will:
+The Windows source deployment script will:
 1. Create `.venv` and install backend dependencies
 2. Install or reuse Node.js, then install `pi-coding-agent`
 3. Build the frontend into `dist/` and sync the root `index.html`
 4. Start the backend and write logs to `%LOCALAPPDATA%\CoMind\comind.log`
 
-For daily startup, double-click [start.cmd](windows/start.cmd); to stop the backend, double-click [stop.cmd](windows/stop.cmd). To start CoMind automatically after Windows login, run [service-install.cmd](windows/service-install.cmd); to remove autostart, run [service-uninstall.cmd](windows/service-uninstall.cmd). To inspect the current state, run [status.cmd](windows/status.cmd). To run a local smoke test, run [test.cmd](windows/test.cmd).
+For daily startup and shutdown, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\start.ps1
+powershell -ExecutionPolicy Bypass -File .\windows\stop.ps1
+```
+
+The repository root also ships a [start.cmd](start.cmd) launcher that does not hardcode where `start.ps1` lives (`windows\start.ps1` → `.\start.ps1` → whole-tree search), so moving the scripts folder can never break a shortcut or the logon task:
+
+```bat
+start.cmd                REM start, then open the browser
+start.cmd -NoBrowser     REM start without opening the browser
+```
+
+To auto-start at logon, register the scheduled task with [install-autostart.ps1](windows/install-autostart.ps1) (it targets `start.cmd`, is safe to re-run, and only needs re-running when the checkout moves):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows\install-autostart.ps1          # register / update
+powershell -ExecutionPolicy Bypass -File .\windows\install-autostart.ps1 -Remove  # remove
+```
 
 The Windows source deployment stores runtime data in `%LOCALAPPDATA%\CoMind`:
 - `private\keys.json`: model API keys
@@ -132,16 +150,16 @@ The Windows source deployment stores runtime data in `%LOCALAPPDATA%\CoMind`:
 
 If `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` points at a disabled placeholder such as `127.0.0.1:9`, the backend does not pass it to pi by default so AI calls do not fail with `Connection error`. Set `SMM_PI_USE_SYSTEM_PROXY=1` before startup if pi should use the system proxy.
 
-For updates, rerun [install.ps1](windows/install.ps1) or [update.ps1](windows/update.ps1); the script stops the previous process, rebuilds, and restarts the app.
+For updates, rerun [install.ps1](windows/install.ps1); the script stops the previous process, rebuilds, and restarts the app.
 
 ### Windows release packaging
 
-Maintainers can run [package-windows.cmd](windows/package-windows.cmd) to create two Windows package types:
+Maintainers can run [package-windows.ps1](windows/package-windows.ps1) to create two Windows package types:
 
 - `comind-<version>-windows-x86_64.zip`: for nontechnical users. Unzip it and double-click `Start CoMind.cmd`. It includes `CoMind.exe`, frontend assets, portable Node.js, and the pi runtime, so users do not need Python / git / Node installed.
-- `comind-<version>-windows-x86_64-dev.zip`: for Windows developers or deployers. It keeps the source tree and one-click scripts; unzip it and run `windows\install.cmd`.
+- `comind-<version>-windows-x86_64-dev.zip`: for Windows developers or deployers. It keeps the source tree and one-click scripts; unzip it and run `windows\install.ps1`.
 
-See [WINDOWS_QUICKSTART.md](WINDOWS_QUICKSTART.md) for package usage. See [WINDOWS_PACKAGING.md](windows/WINDOWS_PACKAGING.md) for build prerequisites, commands, and offline Node zip usage.
+See [package-windows.ps1](windows/package-windows.ps1) for build options and offline Node zip usage.
 
 ## Data & Privacy
 

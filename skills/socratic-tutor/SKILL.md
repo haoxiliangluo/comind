@@ -1,6 +1,6 @@
 ---
 name: "socratic-tutor"
-description: "Structured Socratic tutoring when the user explicitly asks to be taught, quizzed, or drilled to mastery on a topic: diagnostic placement, a skill map with levels 0-5, spaced review, and a final assessment. Trigger phrases: 'teach me', 'tutor me', 'quiz me', 'drill me', 'help me master'. Not for one-off 'explain X' or 'what is X' questions."
+description: "Structured Socratic tutoring when the user explicitly asks to be taught, quizzed, or drilled to mastery on a topic: diagnostic placement, a skill map with levels 0-5, spaced review, and a final assessment. Trigger phrases: 'teach me', 'tutor me', 'quiz me', 'drill me', 'help me master', '教我', '带我学', '考考我', '苏格拉底式教学'. Not for one-off 'explain X' or 'what is X' questions."
 ---
 
 # Socratic Tutor
@@ -38,17 +38,14 @@ Track each subskill at levels 0-5:
     0 unaware . 1 heard of it . 2 can follow along . 3 can do with help
     4 can do independently . 5 can teach it / handle edge cases
 
-Render the map as ASCII after every level change, and whenever the user asks for
-progress:
+Render the map as plain text using solid/light block characters (`█` U+2588 / `░` U+2591; fallback `#` / `.` if a terminal lacks Unicode) after every level change, and whenever the user asks for progress:
 
-    Topic: <topic>                          overall: ######.... 58%
+    Topic: <topic>                          overall: ██████░░░░ 58%
     -----------------------------------------------------------------
-    subskill A            [########..]  4/5  * independent
-    subskill B            [######....]  3/5  <- current focus
-    subskill C            [##........]  1/5
+    subskill A            [████████░░]  4/5  * independent
+    subskill B            [██████░░░░]  3/5  <- current focus
+    subskill C            [██░░░░░░░░]  1/5
     -----------------------------------------------------------------
-
-Use solid/light block characters (U+2588 / U+2591) for the bars when rendering.
 
 ## Teaching loop (repeat per subskill)
 
@@ -100,3 +97,5 @@ back to the loop.
   resume
 - "resume from:" — followed by a saved state block; restore it and continue where it
   left off
+
+<!-- Adapted from Jane Street's socratic-tutor skill (MIT License). -->

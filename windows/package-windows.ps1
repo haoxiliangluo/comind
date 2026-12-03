@@ -8,6 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+# requirements.txt ships next to this script (windows\), not at the repo root.
+$ScriptsDir = Split-Path $PSCommandPath
 Set-Location $Root
 
 function Write-Info([string]$Message) {
@@ -82,8 +84,7 @@ function Copy-Tree([string]$Source, [string]$Destination) {
 }
 
 function Resolve-SystemTar {
-    # 必须用 Windows 自带 bsdtar：Git for Windows 的 /usr/bin/tar 会把
-    # "C:\..." 路径当 URL 主机名解析（Cannot connect to C:），导致打包失败
+    # Must use Windows built-in bsdtar: Git for Windows /usr/bin/tar interprets "C:\..." as a remote host.
     foreach ($cand in @(
         (Join-Path $env:SystemRoot 'System32\tar.exe'),
         (Join-Path $env:SystemRoot 'Sysnative\tar.exe')
@@ -263,6 +264,11 @@ $Version = (Get-Content -Path (Join-Path $Root 'VERSION') -Raw).Trim()
 if (-not $Version) {
     $Version = 'dev'
 }
+# CI builds on a tag in a standalone checkout, where VERSION can lag the tag.
+# Prefer the tag so package names and the bundled VERSION match the release.
+if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') {
+    $Version = $Matches[1]
+}
 
 $ReleaseRoot = Join-Path $Root $ReleaseDir
 $BuildRoot = Join-Path $ReleaseRoot '_build'
@@ -283,7 +289,7 @@ $Python = Resolve-Executable @(
     (Get-Command py -ErrorAction SilentlyContinue).Source
 )
 if (-not $Python) {
-    Fail 'Python is required. Run install.cmd first or install Python 3.12+.'
+    Fail 'Python is required. Run windows\install.ps1 first or install Python 3.12+.'
 }
 
 $Npm = Resolve-Executable @(
@@ -312,12 +318,20 @@ if (-not $SkipWebBuild) {
 }
 
 if (-not (Test-Path (Join-Path $Root 'dist\js\app.js'))) {
-    Fail 'Built web assets are missing. Run install.cmd or rerun package-windows.ps1 without -SkipWebBuild.'
+    Fail 'Built web assets are missing. Run windows\install.ps1 or rerun package-windows.ps1 without -SkipWebBuild.'
 }
 
 Write-Info 'Installing backend build dependencies...'
+# Prefer windows\requirements.txt; fall back to the repo root for older layouts.
+$Requirements = @(
+    (Join-Path $ScriptsDir 'requirements.txt'),
+    (Join-Path $Root 'requirements.txt')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $Requirements) {
+    Fail 'requirements.txt not found. Expected windows\requirements.txt.'
+}
 & $Python -m pip install --upgrade pip
-& $Python -m pip install -r (Join-Path $Root 'requirements.txt')
+& $Python -m pip install -r $Requirements
 & $Python -m pip install pyinstaller
 
 Write-Info 'Building CoMind.exe with PyInstaller...'
@@ -329,9 +343,11 @@ Write-Info 'Building CoMind.exe with PyInstaller...'
     --name CoMind `
     --distpath $PyDist `
     --workpath $PyWork `
+    --exclude-module pytest `
     --add-data "dist;dist" `
     --add-data "ai-assistant;ai-assistant" `
     --add-data "pi-ext;pi-ext" `
+    --add-data "vendor;vendor" `
     --add-data "index.html;." `
     --add-data "map-switcher.js;." `
     --add-data "VERSION;." `
@@ -346,6 +362,25 @@ if (-not (Test-Path (Join-Path $BuiltExeDir 'CoMind.exe'))) {
 
 Write-Info "Preparing user package: $UserRoot"
 Copy-Tree $BuiltExeDir $UserRoot
+
+$SkillsSrc = Join-Path $Root 'skills'
+if (Test-Path $SkillsSrc) {
+    Copy-Tree $SkillsSrc (Join-Path $UserRoot 'skills')
+}
+$McpSrc = Join-Path $Root 'mcp'
+if (Test-Path $McpSrc) {
+    $McpDest = Join-Path $UserRoot 'mcp'
+    New-Item -ItemType Directory -Force -Path $McpDest | Out-Null
+    Get-ChildItem -Path $McpSrc -File | Where-Object { $_.Extension -in @('.py', '.md') } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $McpDest -Force
+    }
+}
+$PiResPy = Join-Path $Root 'scripts\install_pi_resources.py'
+if (Test-Path $PiResPy) {
+    $ScriptsDest = Join-Path $UserRoot 'scripts'
+    New-Item -ItemType Directory -Force -Path $ScriptsDest | Out-Null
+    Copy-Item -LiteralPath $PiResPy -Destination $ScriptsDest -Force
+}
 
 $NodeDir = Join-Path $UserRoot 'n'
 if ($NodeZip) {
@@ -446,13 +481,14 @@ Set-Content -Encoding ASCII -Path (Join-Path $UserRoot 'Start CoMind.cmd') -Valu
     'setlocal',
     'cd /d "%~dp0"',
     'set PYTHONUTF8=1',
+    'if not defined SMM_PORT set SMM_PORT=8789',
     'start "" "%~dp0CoMind.exe"'
 )
 
 Set-Content -Encoding ASCII -Path (Join-Path $UserRoot 'Stop CoMind.cmd') -Value @(
     '@echo off',
     'setlocal',
-    'for /f "tokens=5" %%p in (''netstat -ano ^| findstr ":8789 " ^| findstr "LISTENING"'') do taskkill /PID %%p /F >nul 2>nul',
+    'for /f "tokens=5" %%p in (''netstat -ano ^| findstr ":8789 " ^| findstr "LISTENING"'') do taskkill /PID %%p /T /F >nul 2>nul',
     'echo CoMind stopped.',
     'pause'
 )
@@ -496,6 +532,7 @@ $requiredUserFiles = @(
     (Join-Path $UserRoot 'CoMind.exe'),
     (Join-Path $UserRoot '_internal\index.html'),
     (Join-Path $UserRoot '_internal\map-switcher.js'),
+    (Join-Path $UserRoot '_internal\vendor\katex.min.js'),
     $PiCli
 )
 foreach ($requiredFile in $requiredUserFiles) {
@@ -510,6 +547,7 @@ Assert-ZipContainsEntries $UserZip @(
     'CoMind/CoMind.exe',
     'CoMind/_internal/index.html',
     'CoMind/_internal/map-switcher.js',
+    'CoMind/_internal/vendor/katex.min.js',
     'CoMind/p/a/dist/cli.js'
 )
 Assert-ZipEntryPathLengths $UserZip 190

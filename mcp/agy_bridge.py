@@ -1,70 +1,100 @@
 #!/usr/bin/env python3
 """Antigravity (agy) bridge MCP server —— 让 CoMind 的节点助理把活派给本机 agy。
 
-与 codex_bridge.py 对称：
+与 codex_bridge.py 对称（共用 _mcp_common）：
 - 结构化 brief 进，结构化回执出（不传上下文）
-- 零依赖：标准库 + 本机 `agy` CLI（默认 ~/.local/bin/agy，PATH 里常常没有它）
+- 零依赖：标准库 + 本机 `agy` CLI（PATH 里常常没有它，会尝试常见安装位置）
 
 ⚠️ agy 的坑（实测）：
-1. **出错时 exit code 仍是 0** —— 不能靠返回码判断，必须解析 --output-format json 的 status 字段
+1. **出错时 exit code 仍可能是 0** —— 不能只靠返回码判断，必须解析 --output-format json 的 status 字段
 2. 额度用尽时输出 `AGY_ERROR: {...}` + 最后一行 JSON 里 `"status":"ERROR"` / `"error":"...quota..."`
 3. 调 comind MCP 需要在 ~/.gemini/antigravity-cli/settings.json 的 permissions.allow 里有 `mcp(comind/*)`
 
 环境变量：
-- AGY_BIN                  agy 可执行文件（默认自动找 ~/.local/bin/agy）
-- AGY_BRIDGE_DEFAULT_CWD   默认工作目录
-- AGY_BRIDGE_TIMEOUT       单次最长等待秒数（默认 900）
-- AGY_BRIDGE_MODEL         强制模型（默认交给 agy 会话配置）
+- AGY_BIN                          agy 可执行文件（默认自动查找）
+- AGY_BRIDGE_DEFAULT_CWD           默认工作目录
+- AGY_BRIDGE_TIMEOUT               单次最长等待秒数（默认 900）
+- AGY_BRIDGE_MODEL                 强制模型（默认交给 agy 会话配置）
+- AGY_BRIDGE_ALLOW_SKIP_PERMISSIONS 设为 1 才允许调用方传 skip_permissions（默认禁用）
 
-用法：
-    pi mcp add agy -- python3 /home/movexbot/CoMind/mcp/agy_bridge.py
+用法（路径换成你本机的 mcp 目录）：
+    pi mcp add agy -- python3 <CoMind>/mcp/agy_bridge.py
 """
 
 import json
 import os
-import shutil
-import subprocess
 import sys
-import time
+
+if __package__:
+    from . import _mcp_common as common
+else:
+    import _mcp_common as common
 
 SERVER_NAME = "agy-bridge"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_CWD = os.environ.get("AGY_BRIDGE_DEFAULT_CWD") or os.getcwd()
 MAX_BRIEF_CHARS = 8000
-DEFAULT_TIMEOUT = float(os.environ.get("AGY_BRIDGE_TIMEOUT", "900"))
+# Windows 经 .cmd 垫片启动时整条命令行上限 8191 字符；超出会被截断/失败
+WIN_CMD_BRIEF_LIMIT = 6000
+DEFAULT_TIMEOUT = common.env_float("AGY_BRIDGE_TIMEOUT", 900.0)
 FORCED_MODEL = os.environ.get("AGY_BRIDGE_MODEL") or ""
+
+_FAIL_STATUS = ("ERROR", "FAILED", "FAILURE", "TIMEOUT", "CANCELLED", "CANCELED", "ABORTED")
+
+_fail = common.fail_json
 
 
 def _agy_bin() -> str | None:
     env = os.environ.get("AGY_BIN")
-    if env and os.path.isfile(env):
-        return env
-    found = shutil.which("agy")
-    if found:
-        return found
-    # PATH 里通常没有 ~/.local/bin —— 本机实测 agy 就装在这里
-    fallback = os.path.expanduser("~/.local/bin/agy")
-    return fallback if os.path.isfile(fallback) else None
-
-
-def _fail(msg: str, **extra) -> str:
-    out = {"ok": False, "error": msg}
-    out.update(extra)
-    return json.dumps(out, ensure_ascii=False)
+    if env:
+        found = common.resolve_bin(env)
+        if found:
+            return found
+    candidates = ("~/.local/bin/agy",)
+    if os.name == "nt":
+        candidates = (
+            "%LOCALAPPDATA%\\Programs\\agy\\agy.exe",
+            "%LOCALAPPDATA%\\agy\\agy.exe",
+            "%APPDATA%\\npm\\agy.cmd",
+            "~\\.local\\bin\\agy.exe",
+        )
+    return common.resolve_bin("agy", candidates)
 
 
 def _parse_result(stdout: str) -> dict | None:
-    """agy --output-format json 的最后一行是结果 JSON；前面可能有横幅/错误行。"""
-    for line in reversed(stdout.splitlines()):
-        s = line.strip()
-        if not s.startswith("{"):
-            continue
+    """解析 agy --output-format json 的结果：优先整段 JSON，再逐行/多行回溯找 JSON。"""
+    text = (stdout or "").strip()
+
+    def _ok(obj):
+        return isinstance(obj, dict) and ("status" in obj or "response" in obj)
+
+    if text.startswith("{"):
         try:
-            obj = json.loads(s)
+            obj = json.loads(text)
+            if _ok(obj):
+                return obj
         except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and ("status" in obj or "response" in obj):
-            return obj
+            pass
+    lines = text.splitlines()
+    # 单行 JSON（最后一行优先）
+    for line in reversed(lines):
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if _ok(obj):
+                return obj
+    # 多行 pretty JSON：从每个以 "{" 开头的行起，尝试解析到末尾
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].lstrip().startswith("{"):
+            try:
+                obj = json.loads("\n".join(lines[i:]))
+            except json.JSONDecodeError:
+                continue
+            if _ok(obj):
+                return obj
     return None
 
 
@@ -82,67 +112,70 @@ def _explain_error(status_text: str) -> str | None:
 
 
 def tool_ask_agy(args: dict) -> str:
-    brief = (args or {}).get("brief") or (args or {}).get("task") or (args or {}).get("prompt")
-    if not isinstance(brief, str) or not brief.strip():
-        return _fail("需要 brief（结构化交接包）：目标 / 已试过 / 卡在哪 / 证据 / 假设 / 要它做什么 / 别重复")
-    brief = brief.strip()
-    truncated = False
-    if len(brief) > MAX_BRIEF_CHARS:
+    brief, err = common.compose_brief(args)
+    if err:
+        return _fail(err)
+    truncated = len(brief) > MAX_BRIEF_CHARS
+    if truncated:
         brief = brief[:MAX_BRIEF_CHARS]
-        truncated = True
 
     binary = _agy_bin()
     if not binary:
-        return _fail("找不到 agy：装好后设 AGY_BIN，或确认 ~/.local/bin/agy 存在")
+        return _fail("找不到 agy：装好后设 AGY_BIN，或确认它在 PATH / ~/.local/bin 下")
 
-    workdir = (args.get("workdir") or DEFAULT_CWD or os.getcwd()).strip()
+    if os.name == "nt" and binary.lower().endswith((".cmd", ".bat")) and len(brief) > WIN_CMD_BRIEF_LIMIT:
+        return _fail(
+            "Windows 下经 .cmd 垫片调用 agy 时命令行上限约 8191 字符，当前 brief 过长（%d）；"
+            "请精简到 %d 字符内" % (len(brief), WIN_CMD_BRIEF_LIMIT)
+        )
+
+    workdir = common.need_str(args, "workdir") or DEFAULT_CWD or os.getcwd()
     if not os.path.isdir(workdir):
         return _fail("workdir 不存在：%s" % workdir)
-    try:
-        timeout = float(args.get("timeout") or DEFAULT_TIMEOUT)
-    except (TypeError, ValueError):
-        timeout = DEFAULT_TIMEOUT
-    timeout = max(30.0, min(timeout, 1800.0))
+    timeout = common.clamp_timeout(args.get("timeout"), DEFAULT_TIMEOUT)
 
-    # 不传 --print-timeout：默认 0s = 等这一轮跑完；超时由 subprocess 自己控。
+    # brief 以 "-" 开头（Markdown 列表等）可能被 CLI 解析成选项：加一个中性前缀
+    prompt = brief if not brief.startswith("-") else "【交接包】\n" + brief
+    # 不传 --print-timeout：默认 0s = 等这一轮跑完；超时由我们自己控。
     # （实测传 "60" 会被 agy 当成子命令，参数解析失败后只打印 help）
-    cmd = [binary, "-p", brief, "--output-format", "json"]
-    mode = (args.get("mode") or "").strip()
+    cmd = [binary, "-p", prompt, "--output-format", "json"]
+    mode = common.need_str(args, "mode") or ""
     if mode in ("plan", "accept-edits", "auto"):
         cmd += ["--mode", mode]
-    effort = (args.get("effort") or "").strip()
+    effort = common.need_str(args, "effort") or ""
     if effort in ("low", "medium", "high", "xhigh", "max"):
         cmd += ["--effort", effort]
-    model = (args.get("model") or FORCED_MODEL or "").strip()
+    model = common.need_str(args, "model") or FORCED_MODEL
     if model:
         cmd += ["--model", model]
     if args.get("skip_permissions"):
+        if not common.env_flag("AGY_BRIDGE_ALLOW_SKIP_PERMISSIONS"):
+            return _fail("skip_permissions 默认禁用：需在 MCP server 环境里显式设置 AGY_BRIDGE_ALLOW_SKIP_PERMISSIONS=1")
         cmd.append("--dangerously-skip-permissions")
 
-    started = time.time()
     try:
-        proc = subprocess.run(
-            cmd, cwd=workdir, text=True, capture_output=True, timeout=timeout + 30,
-        )
-    except subprocess.TimeoutExpired:
-        return _fail("agy 超时（%.0fs 未返回）" % timeout, timeout_sec=timeout)
+        res = common.run_cli(cmd, cwd=workdir, timeout=timeout)
     except Exception as exc:
         return _fail("调用 agy 失败：%s" % exc)
 
-    raw = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-    parsed = _parse_result(proc.stdout or "") or _parse_result(raw)
-    elapsed = round(time.time() - started, 1)
+    raw = res.stdout + (("\n" + res.stderr) if res.stderr else "")
+    elapsed = round(res.elapsed, 1)
+    if res.timed_out:
+        return _fail("agy 超时（%.0fs 未返回）" % timeout, timeout_sec=timeout,
+                     raw_output=raw[-2000:], elapsed_sec=elapsed)
 
+    parsed = _parse_result(res.stdout) or _parse_result(raw)
     if not parsed:
         # 没有可解析的 JSON：说明启动就失败了（参数/权限/二进制损坏）
         hint = _explain_error(raw) or "agy 未返回可解析结果"
-        return _fail(hint, raw_output=raw[-2000:], elapsed_sec=elapsed, exit_code=proc.returncode)
+        return _fail(hint, raw_output=raw[-2000:], elapsed_sec=elapsed, exit_code=res.returncode)
 
     status = str(parsed.get("status") or "")
     err_text = str(parsed.get("error") or "")
     reply = str(parsed.get("response") or "")
     usage = parsed.get("usage") or {}
-    ok = status.upper() not in ("ERROR", "FAILED") and not err_text
+    status_failed = status.upper() in _FAIL_STATUS
+    ok = not status_failed and not err_text and res.returncode == 0
 
     result = {
         "ok": ok,
@@ -154,13 +187,18 @@ def tool_ask_agy(args: dict) -> str:
         "conversation_id": parsed.get("conversation_id") or "",
         "num_turns": parsed.get("num_turns"),
         "finished_reason": parsed.get("finished_reason") or "",
+        "exit_code": res.returncode,
     }
     if truncated:
         result["brief_truncated"] = True
         result["note"] = "brief 超 %d 字符已截断——交接包要精炼" % MAX_BRIEF_CHARS
-    if err_text:
-        result["error"] = _explain_error(err_text) or err_text
-        result["raw_error"] = err_text
+    if not ok:
+        # 失败必须带 error，MCP 才会标 isError
+        detail = err_text or ("agy 状态 %s" % status if status_failed else "agy 非零退出（exit %s）" % res.returncode)
+        result["error"] = _explain_error(detail) or detail
+        result["raw_error"] = detail
+        if not reply:
+            result["raw_output"] = raw[-2000:]
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -168,20 +206,20 @@ def tool_agy_status(args: dict) -> str:
     """自检：agy 在不在、版本、可用模型、已接的 MCP。不消耗额度。"""
     binary = _agy_bin()
     if not binary:
-        return _fail("找不到 agy：设 AGY_BIN 或确认 ~/.local/bin/agy")
+        return _fail("找不到 agy：设 AGY_BIN 或确认它在 PATH / ~/.local/bin 下")
     info = {"ok": True, "agy_bin": binary, "default_cwd": DEFAULT_CWD}
     try:
-        v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60)
-        info["version"] = (v.stdout or v.stderr or "").strip()[:80]
+        v = common.run_cli([binary, "--version"], timeout=60)
+        info["version"] = ((v.stdout or v.stderr).strip())[:80]
     except Exception as exc:
         info["version_error"] = str(exc)
     try:
-        m = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=60)
-        info["print_mode"] = ("--print" in (m.stdout or "")) or ("Run a single prompt non-interactively" in (m.stdout or ""))
+        m = common.run_cli([binary, "--help"], timeout=60)
+        info["print_mode"] = ("--print" in m.stdout) or ("Run a single prompt non-interactively" in m.stdout)
     except Exception:
         pass
     try:
-        mc = subprocess.run([binary, "mcp", "list"], capture_output=True, text=True, timeout=90)
+        mc = common.run_cli([binary, "mcp", "list"], timeout=90)
         info["mcp"] = (mc.stdout or "").strip()[:600]
     except Exception as exc:
         info["mcp_error"] = str(exc)
@@ -194,21 +232,30 @@ TOOLS = [
         "description": (
             "把卡点交给本机 Antigravity（agy，Gemini 系）处理，同步等它返回。"
             "适合：需要另一条独立思路/另一家模型的判断，或让 agy 用它自己的 MCP（含 comind 脑图）干活。"
-            "**必须传结构化 brief，别倒上下文**："
-            "【目标】｜【已试过】｜【卡在哪】｜【证据】｜【假设】｜【要它做什么】｜【别重复】"
+            "**必须传结构化交接包，别倒上下文**：必填 goal + ask，可选 tried / blocker / evidence / assumption / avoid。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "brief": {"type": "string", "description": "结构化交接包（≤8000 字符）"},
+                "goal": {"type": "string", "description": "要解决什么（一句话）"},
+                "ask": {"type": "string", "description": "要它做什么：判断 / 写代码 / 给方案"},
+                "tried": {"type": "string", "description": "做过哪些尝试、各自结果"},
+                "blocker": {"type": "string", "description": "具体的报错原文 / 现象 / 复现步骤"},
+                "evidence": {"type": "string", "description": "文件:行、日志片段、节点 uid、命令"},
+                "assumption": {"type": "string", "description": "你怀疑的原因（可以多条）"},
+                "avoid": {"type": "string", "description": "已经排除的路径，别再重复"},
+                "brief": {"type": "string", "description": "（兼容旧写法）自由文本交接包（≤8000 字符）"},
                 "workdir": {"type": "string", "description": "agy 的工作目录（默认当前项目）"},
                 "mode": {"type": "string", "description": "执行模式：plan / accept-edits / auto（可选）"},
                 "effort": {"type": "string", "description": "推理强度：low / medium / high / xhigh / max（可选）"},
                 "model": {"type": "string", "description": "指定模型（agy models 看列表）"},
                 "timeout": {"type": "number", "description": "最长等待秒数，默认 900，上限 1800"},
-                "skip_permissions": {"type": "boolean", "description": "跳过工具权限确认（危险，仅在需要它实际操作时）"},
+                "skip_permissions": {
+                    "type": "boolean",
+                    "description": "跳过工具权限确认（危险；server 端需设 AGY_BRIDGE_ALLOW_SKIP_PERMISSIONS=1 才生效）",
+                },
             },
-            "required": ["brief"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -224,78 +271,26 @@ HANDLERS = {
     "agy_status": tool_agy_status,
 }
 
-
-def _result(req_id, result):
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
-
-
-def _error(req_id, code, message):
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+INSTRUCTIONS = (
+    "Antigravity 桥接：把卡点交给本机 agy（Gemini 系）。"
+    "先 agy_status 确认可用；ask_agy 必须传结构化交接包（goal + ask 必填），不要倒上下文。"
+)
 
 
 def handle(req: dict) -> dict | None:
-    method = req.get("method") or ""
-    req_id = req.get("id")
-    params = req.get("params") or {}
-
-    if method == "initialize":
-        ver = params.get("protocolVersion") or "2024-11-05"
-        return _result(req_id, {
-            "protocolVersion": ver,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": (
-                "Antigravity 桥接：把卡点交给本机 agy（Gemini 系）。"
-                "先 agy_status 确认可用；ask_agy 必须传结构化 brief，不要倒上下文。"
-            ),
-        })
-    if method in ("notifications/initialized", "notifications/cancelled"):
-        return None
-    if method == "ping":
-        return _result(req_id, {})
-    if method == "tools/list":
-        return _result(req_id, {"tools": TOOLS})
-    if method == "tools/call":
-        name = params.get("name") or ""
-        args = params.get("arguments") or {}
-        fn = HANDLERS.get(name)
-        if fn is None:
-            return _error(req_id, -32602, "未知工具：%s" % name)
-        text = fn(args if isinstance(args, dict) else {})
-        is_error = False
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict) and parsed.get("error"):
-                is_error = True
-        except Exception:
-            pass
-        return _result(req_id, {"content": [{"type": "text", "text": text}], "isError": is_error})
-    if method in ("resources/list", "prompts/list"):
-        return _result(req_id, {"resources": []} if method == "resources/list" else {"prompts": []})
-    if req_id is None:
-        return None
-    return _error(req_id, -32601, "不支持的方法：%s" % method)
+    return common.handle_request(
+        req,
+        server_name=SERVER_NAME,
+        server_version=SERVER_VERSION,
+        instructions=INSTRUCTIONS,
+        tools=TOOLS,
+        handlers=HANDLERS,
+    )
 
 
-def main() -> None:
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
-            sys.stdout.write(json.dumps(_error(None, -32700, "JSON 解析失败")) + "\n")
-            sys.stdout.flush()
-            continue
-        try:
-            resp = handle(req)
-        except Exception as exc:
-            resp = _error(req.get("id"), -32603, "内部错误：%s" % exc)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+def main() -> int:
+    return common.run_stdio(handle)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

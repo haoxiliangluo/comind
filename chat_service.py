@@ -824,6 +824,7 @@ class ChatSession:
         self._detached = False  # detach 后为 True：events 不再回写 mapping
         self._abort_gen = 0  # incremented on each abort; _force_kill only acts if unchanged
         self._shell_launch = False  # Windows 下经 cmd.exe 启动时 True（kill 需杀进程树）
+        self._prompt_file: Path | None = None
 
     def spawn(self) -> None:
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -916,7 +917,15 @@ class ChatSession:
             "--tools", tools,
         ]
         if system_prompt:
-            cmd += ["--append-system-prompt", system_prompt]
+            # Windows 上 cmd.exe 命令行上限 8191 字符（且会解释 | < > & 换行）；
+            # Linux 上也能避免超长 prompt 暴露在 ps 命令行。pi --append-system-prompt 支持传文件路径。
+            try:
+                prompt_path = Path(self.session_file).with_suffix(".prompt.md")
+                prompt_path.write_text(system_prompt, encoding="utf-8")
+                self._prompt_file = prompt_path
+                cmd += ["--append-system-prompt", str(prompt_path)]
+            except OSError:
+                cmd += ["--append-system-prompt", system_prompt]
 
         popen_kwargs = {
             "stdin": subprocess.PIPE,
@@ -1088,6 +1097,13 @@ class ChatSession:
             self._in_turn = False
             proc = self.proc
             self.proc = None
+            prompt_file = self._prompt_file
+            self._prompt_file = None
+        if prompt_file is not None:
+            try:
+                prompt_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         if proc:
             try:
                 if os.name == "nt":

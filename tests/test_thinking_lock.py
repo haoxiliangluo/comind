@@ -8,6 +8,7 @@
 """
 import io
 import json
+import shlex
 from pathlib import Path
 
 import backend
@@ -23,6 +24,10 @@ def _capture_spawn(monkeypatch):
 
     class _FakeProc:
         def __init__(self, cmd, **kwargs):
+            # Windows 上 PI_NEEDS_SHELL 为真时，chat_service 交给 Popen 的是
+            # list2cmdline 拼出的字符串；按 Windows 规则拆开就能断言 --thinking 的取值。
+            if isinstance(cmd, str):
+                cmd = shlex.split(cmd, posix=False)
             cmds.append(cmd)
             self.stdout = io.StringIO("")   # 读线程首行即 EOF，立刻退出
             self.stderr = io.StringIO("")

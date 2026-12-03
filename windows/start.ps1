@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$NoBrowser
 )
 
@@ -81,7 +81,7 @@ New-Item -ItemType Directory -Force -Path $MapRoot | Out-Null
 
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 if (-not (Test-Path $Python)) {
-    throw "Python venv not found. Run install.cmd first."
+    throw "Python venv not found. Run windows\install.ps1 first."
 }
 
 $BuiltApp = Join-Path $Root 'dist\js\app.js'
@@ -108,7 +108,10 @@ if (Test-Path $PidFile) {
         $OldPid = [int](Get-Content $PidFile -ErrorAction Stop | Select-Object -First 1)
         $OldProc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
         if ($OldProc -and $OldProc.ProcessName -in @('python', 'CoMind')) {
-            Stop-Process -Id $OldPid -Force -ErrorAction Stop
+            & taskkill /PID $OldPid /T /F 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Stop-Process -Id $OldPid -Force -ErrorAction Stop
+            }
             Write-Info "Stopped previous instance $OldPid"
         }
         else {
@@ -121,18 +124,24 @@ if (Test-Path $PidFile) {
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
 
+$env:PYTHONUTF8 = '1'
 $env:SMM_PORT = if ($env:SMM_PORT) { $env:SMM_PORT } else { '8789' }
 $env:SMM_DATA_DIR = $DataRoot
 $env:SMM_MAP_DIR = $MapRoot
 $env:SMM_CHAT_SESSION_DIR = $SessionRoot
 
 Write-Info 'Starting backend...'
-$Process = Start-Process -FilePath $Python -ArgumentList 'backend.py' -WorkingDirectory $Root -PassThru -WindowStyle Hidden
+# Redirect stdout/stderr to files so hidden-window startup failures are observable in logs.
+$BackendErrLog = Join-Path $DataRoot 'comind.err.log'
+$Process = Start-Process -FilePath $Python -ArgumentList 'backend.py' -WorkingDirectory $Root -PassThru -WindowStyle Hidden -RedirectStandardOutput $LogFile -RedirectStandardError $BackendErrLog
 
 $Url = "http://127.0.0.1:$($env:SMM_PORT)"
 $Ready = $false
 for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Milliseconds 500
+    if ($Process.HasExited) {
+        break
+    }
     try {
         Invoke-WebRequest -UseBasicParsing -Uri "$Url/api/version" -TimeoutSec 2 | Out-Null
         $Ready = $true
@@ -143,17 +152,20 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 
 if (-not $Ready) {
-    Write-Warn "Backend did not become ready. Check log: $LogFile"
+    if (-not $Process.HasExited) {
+        & taskkill /PID $Process.Id /T /F 2>$null | Out-Null
+    }
+    Write-Warn "Backend did not become ready. Check log: $LogFile and $BackendErrLog"
     exit 1
 }
 
+# Record the real listening PID (venv python.exe is a launcher shim that spawns a child interpreter).
 $ListenerPid = Get-ListeningPid $env:SMM_PORT
-if ($ListenerPid -and $ListenerPid -ne $Process.Id) {
-    Write-Warn "Port $($env:SMM_PORT) is held by PID $ListenerPid, not the process we started; pid file not written."
-    $ListenerPid = $null
-}
 if (-not $ListenerPid) {
     $ListenerPid = $Process.Id
+}
+elseif ($ListenerPid -ne $Process.Id) {
+    Write-Info "Listener PID $ListenerPid (venv launcher PID $($Process.Id))."
 }
 try {
     $ListenerPid | Set-Content $PidFile -ErrorAction Stop
@@ -165,7 +177,7 @@ catch {
 Write-Info "Open $Url"
 Write-Info "Data: $DataRoot"
 Write-Info "Maps: $MapRoot"
-Write-Info "Logs: $LogFile"
+Write-Info "Logs: $LogFile / $BackendErrLog"
 if (-not $NoBrowser) {
     Start-Process $Url
 }
