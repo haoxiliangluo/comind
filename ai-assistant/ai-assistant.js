@@ -2302,9 +2302,14 @@
   function applyCanvasDark(dark) {
     if (!_mindMap || !_mindMap.setThemeConfig) return;
     try {
-      const cur = (_mindMap.getCustomThemeConfig && _mindMap.getCustomThemeConfig()) || {};
+      // 关键：备份必须用「完整合并后的主题」_mindMap.themeConfig，
+      // 不能用 getCustomThemeConfig()——它只返回用户自定义的覆盖项（通常是空 {}），
+      // 拿它当备份再 setThemeConfig 会把 fontSize/padding/shape/margin 等全部冲掉，
+      // 表现就是「深色切回浅色后节点颜色/字号不对」。
+      const full = _mindMap.themeConfig;
+      if (!full) return;
       if (dark) {
-        if (!_lightThemeBackup) _lightThemeBackup = JSON.parse(JSON.stringify(cur));
+        if (!_lightThemeBackup) _lightThemeBackup = JSON.parse(JSON.stringify(full));
         _mindMap.setThemeConfig(deepMerge(_lightThemeBackup, DARK_THEME));
       } else if (_lightThemeBackup) {
         _mindMap.setThemeConfig(_lightThemeBackup);
