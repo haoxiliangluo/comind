@@ -601,10 +601,6 @@ html.comind-dark .ai-bubble.assistant {
   background: transparent; border: none; color: var(--cd-fg);
   border-radius: 0; padding: 2px 0 10px 0;
 }
-html.comind-dark .ai-bubble.user {
-  background: #2b2b2b; color: var(--cd-fg);
-  border: 1px solid #3a3a3a; border-radius: 8px; padding: 7px 11px;
-}
 html.comind-dark .ai-bubble a { color: #4daafc; }
 html.comind-dark .ai-bubble strong { color: #e8e8e8; }
 html.comind-dark .ai-bubble code {
@@ -724,13 +720,15 @@ html.comind-dark .ai-hist-item:hover { background: var(--cd-bg-hover); }
  */
 html.comind-dark .ai-panel { width: 540px; }
 
-/* 用户消息：左侧竖线引用块 */
+/* 用户消息：右对齐灰块（保持「我发的在右边」的直觉；Antigravity 那边是
+   左侧竖线引用块，但聊天面板右对齐更好定位自己说了什么） */
 html.comind-dark .ai-bubble.user {
-  margin-left: 0; margin-right: 0;
-  background: rgba(255, 255, 255, .04);
-  border: none; border-left: 2px solid #5a5a5a;
-  border-radius: 0 4px 4px 0;
-  color: #c8c8c8; padding: 8px 12px; max-width: 100%;
+  margin-left: auto; margin-right: 0;
+  background: #2b2b2b;
+  border: 1px solid #3a3a3a;
+  border-bottom-right-radius: 3px;
+  border-radius: 8px 8px 3px 8px;
+  color: #d4d4d4; padding: 8px 12px; max-width: 88%;
 }
 
 /* 助手消息：纯文本流，行高更松 */
