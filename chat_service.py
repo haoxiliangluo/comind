@@ -448,6 +448,13 @@ def _is_loopback_blackhole_proxy(value: str) -> bool:
         return False
 
 
+# API 域名直连白名单：实测 DeepSeek API 直连 0.59s、走本地代理 1.42s，
+# 且代理链路的长连接经常被中间层重置（ECONNRESET / UND_ERR_SOCKET），
+# 表现就是聊天里莫名其妙「超时」，重试 3 次也救不回来。
+# 这些域名都支持国内直连，绕代理既快又稳；其他外网请求（web_fetch 等）仍走代理。
+_DIRECT_HOSTS = ("api.deepseek.com", ".deepseek.com")
+
+
 def _sanitize_pi_proxy_env(env: dict[str, str]) -> None:
     """Avoid passing disabled placeholder proxies to pi's EnvHttpProxyAgent."""
     if _env_flag_enabled(env.get("SMM_PI_USE_SYSTEM_PROXY")):
@@ -460,6 +467,14 @@ def _sanitize_pi_proxy_env(env: dict[str, str]) -> None:
             removed.append(name)
     if removed:
         logger.info("Ignoring disabled proxy env for pi: %s", ", ".join(sorted(set(removed))))
+    # 不论代理开没开，都把 API 域名加进 NO_PROXY（直连）
+    current = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    missing = [h for h in _DIRECT_HOSTS if h not in current]
+    if missing:
+        merged = ",".join([p for p in [current, *missing] if p])
+        env["NO_PROXY"] = merged
+        env["no_proxy"] = merged
+        logger.info("pi NO_PROXY += %s (API 直连)", ", ".join(missing))
 
 
 def _redact_diagnostic(message: str) -> str:
