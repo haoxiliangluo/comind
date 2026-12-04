@@ -51,6 +51,9 @@
       menuCopyRef: "复制节点引用（含 uid）",
       menuCopyAgentRef: "复制节点 + 助理引用（含 @短码）",
       menuCopied: "已复制：{text}",
+      darkMode: "深色模式",
+      darkOn: "🌙 已切换到深色模式",
+      darkOff: "☀️ 已切换到浅色模式",
       statsTooltip: "当前分支会话：输入（缓存未命中）/ 输出 / 缓存读 · 总计=三者相加（同 DeepSeek 后台的 token 总量）· 费用 · 上下文窗口占用",
       statsTotal: "总计",
       statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
@@ -152,6 +155,9 @@
       menuCopyRef: "Copy node reference (with uid)",
       menuCopyAgentRef: "Copy node + assistant reference (with @handle)",
       menuCopied: "Copied: {text}",
+      darkMode: "Dark mode",
+      darkOn: "🌙 Dark mode on",
+      darkOff: "☀️ Light mode on",
       statsTooltip: "This branch: input (cache miss) / output / cache read · total = their sum (same as the token total on the DeepSeek dashboard) · cost · context window usage",
       statsTotal: "total",
       statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
@@ -586,6 +592,7 @@
         <select class="ai-thinking-select" id="ai-thinking" title="${t("thinkingLevel")}"></select>
         <button class="ai-tool-btn ai-lock-btn" id="ai-thinking-lock" title="${t("thinkingLockHint")}">🔓</button>
         <button class="ai-tool-btn" id="ai-bg" title="${t("background")}">📝 <span>${t("background")}</span></button>
+        <button class="ai-tool-btn" id="ai-dark" title="${t("darkMode")}">🌙</button>
         <button class="ai-tool-btn" id="ai-settings" title="${t("settings")}">⚙️ <span>${t("settings")}</span></button>
       </div>
       <div class="ai-stats-bar">
@@ -622,6 +629,7 @@
     document.getElementById("ai-rollback").addEventListener("click", toggleRollbackList);
     document.getElementById("ai-hist").addEventListener("click", toggleSessions);
     document.getElementById("ai-bg").addEventListener("click", openBg);
+    document.getElementById("ai-dark").addEventListener("click", toggleDarkMode);
     document.getElementById("ai-bg-close").addEventListener("click", closeBg);
     document.getElementById("ai-bg-save").addEventListener("click", saveBg);
     document.getElementById("ai-settings").addEventListener("click", openSettings);
@@ -2260,6 +2268,78 @@
   }
 
   /* ── 背景信息 ── */
+  /* ── 深色模式（对齐 VSCode 风格）──
+   * UI 部分：CoMind 上游早就预留了 localConfig.isDark，十多个 Vue 组件都有 &.isDark
+   * 样式（右键菜单、导航器、设置面板…），只是没给入口。这里补开关：
+   * commit 一下 Vuex，整站 UI 跟着变；同时给画布套深色主题。
+   */
+  const DARK_THEME = {
+    backgroundColor: "#1e1e1e",
+    lineColor: "#4d4d4d",
+    root: { fillColor: "#0e639c", color: "#ffffff", borderColor: "#0e639c" },
+    second: { fillColor: "#252526", color: "#d4d4d4", borderColor: "#0e639c" },
+    node: { fillColor: "#252526", color: "#d4d4d4", borderColor: "#3c3c3c" },
+    generalization: { fillColor: "#252526", color: "#d4d4d4", borderColor: "#3c3c3c" },
+  };
+  let _lightThemeBackup = null;
+  function deepMerge(base, over) {
+    const out = Object.assign({}, base || {});
+    Object.keys(over || {}).forEach((k) => {
+      const v = over[k];
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        out[k] = deepMerge((base || {})[k], v);
+      } else {
+        out[k] = v;
+      }
+    });
+    return out;
+  }
+  function appStore() {
+    const appEl = document.getElementById("app");
+    const root = appEl && appEl.__vue__;
+    return (root && root.$store) || null;
+  }
+  function applyCanvasDark(dark) {
+    if (!_mindMap || !_mindMap.setThemeConfig) return;
+    try {
+      const cur = (_mindMap.getCustomThemeConfig && _mindMap.getCustomThemeConfig()) || {};
+      if (dark) {
+        if (!_lightThemeBackup) _lightThemeBackup = JSON.parse(JSON.stringify(cur));
+        _mindMap.setThemeConfig(deepMerge(_lightThemeBackup, DARK_THEME));
+      } else if (_lightThemeBackup) {
+        _mindMap.setThemeConfig(_lightThemeBackup);
+        _lightThemeBackup = null;
+      }
+    } catch (e) {
+      console.warn("[comind] 画布深色主题切换失败", e);
+    }
+  }
+  function renderDarkButton(dark) {
+    const btn = document.getElementById("ai-dark");
+    if (!btn) return;
+    btn.textContent = dark ? "☀️" : "🌙";
+    btn.classList.toggle("ai-dark-on", !!dark);
+    btn.title = t("darkMode") + (dark ? " ✓" : "");
+  }
+  function toggleDarkMode() {
+    const store = appStore();
+    if (!store) { toast(t("darkMode") + " ✗"); return; }
+    const next = !store.state.localConfig.isDark;
+    // commit 会走 storeLocalConfig 持久化到当前脑图文件 → 下次打开保持
+    store.commit("setLocalConfig", { isDark: next });
+    applyCanvasDark(next);
+    renderDarkButton(next);
+    toast(next ? t("darkOn") : t("darkOff"));
+  }
+  // 页面加载时同步：文件里存的是深色就直接用深色
+  function syncDarkState() {
+    const store = appStore();
+    if (!store) return;
+    const dark = !!store.state.localConfig.isDark;
+    renderDarkButton(dark);
+    if (dark) applyCanvasDark(true);
+  }
+
   function openBg() {
     const drawer = document.getElementById("ai-bg-drawer");
     drawer.classList.remove("hidden");
@@ -3065,6 +3145,9 @@
     installCenterWithPanel(mindMap);
     installEscBackToCanvas(mindMap);
     installNodeContextMenu(mindMap);
+    // 深色状态与文件里的 localConfig.isDark 对齐（store 就绪后再同步）
+    setTimeout(syncDarkState, 0);
+    setTimeout(syncDarkState, 800);
     createDOM();
     // 预拉一次 agents，确保未打开面板前右键节点也能拿到 @handle
     refreshAgents();

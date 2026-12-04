@@ -532,3 +532,6 @@
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .ai-node-menu-item:hover { background: #f2f6fc; color: #409eff; }
+
+/* ── 深色模式按钮（AI 面板工具栏）── */
+.ai-dark-on { background: #2b2b2b !important; border-color: #444 !important; }
