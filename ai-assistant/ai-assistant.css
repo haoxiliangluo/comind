@@ -537,44 +537,179 @@
 .ai-dark-on { background: #2b2b2b !important; border-color: #444 !important; }
 
 /* ══════════════════════════════════════════════════════════════
-   深色模式（VSCode Dark+ 配色）
-   由 ai-assistant.js 在 <html> 上切 .comind-dark 类驱动。
-   CoMind 的 Vue 组件各自有 .isDark 样式（localConfig.isDark 控制），
-   但 AI 面板是挂在 body 下的独立 DOM，只能自己维护一套。
+   深色模式 —— 仿 VSCode / Antigravity 的 agent 面板观感
+   由 ai-assistant.js 在 <html> 上切 .comind-dark 驱动。
+
+   设计要点（与浅色卡片式区分）：
+   - 面板/消息区用编辑器级深色（#1e1e1e），头部与工具条 #252526
+   - 用户消息：右对齐浅灰块；助手消息：**无卡片**，直接文字（VSCode 风格）
+   - 分隔靠留白和极淡边线，不靠阴影
+   - 强调色 #007acc（VSCode 蓝），等宽字体用于代码/工具调用
    ══════════════════════════════════════════════════════════════ */
-html.comind-dark .ai-panel { background: #252526; color: #d4d4d4; border-color: #3c3c3c; }
-html.comind-dark .ai-header { background: #2d2d30; border-color: #3c3c3c; color: #d4d4d4; }
-html.comind-dark .ai-header .ai-btn-sm,
-html.comind-dark .ai-tool-btn { color: #d4d4d4; }
-html.comind-dark .ai-header .ai-btn-sm:hover { background: #3e3e42; }
-html.comind-dark .ai-messages { background: #1e1e1e; }
-html.comind-dark .ai-bubble.assistant { background: #252526; color: #d4d4d4; border-color: #3c3c3c; }
-html.comind-dark .ai-bubble.user { background: #0e639c; color: #fff; }
-html.comind-dark .ai-bubble code { background: rgba(255,255,255,.1); color: #ce9178; }
-html.comind-dark .ai-bubble .ai-code { background: #1b1b1b; color: #d4d4d4; }
-html.comind-dark .ai-messages th { background: #2d2d30; color: #d4d4d4; border-color: #3c3c3c; }
-html.comind-dark .ai-messages td { background: #252526; color: #d4d4d4; border-color: #3c3c3c; }
+html.comind-dark {
+  --cd-bg-editor: #1e1e1e;
+  --cd-bg-panel: #252526;
+  --cd-bg-raise: #2d2d30;
+  --cd-bg-input: #313131;
+  --cd-bg-hover: #2a2d2e;
+  --cd-border: #3c3c3c;
+  --cd-border-soft: #333333;
+  --cd-fg: #cccccc;
+  --cd-fg-dim: #9d9d9d;
+  --cd-fg-faint: #6b6b6b;
+  --cd-accent: #007acc;
+  --cd-accent-fg: #ffffff;
+  --cd-code-bg: #1b1b1b;
+  --cd-code-fg: #ce9178;
+}
+
+/* 面板外壳：贴边观感，弱阴影 */
+html.comind-dark .ai-panel {
+  background: var(--cd-bg-panel); color: var(--cd-fg);
+  border-color: var(--cd-border); box-shadow: 0 8px 28px rgba(0,0,0,.55);
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+/* 头部：紧凑，像 VSCode 的 panel title */
+html.comind-dark .ai-header {
+  background: var(--cd-bg-panel); border-bottom: 1px solid var(--cd-border-soft);
+  color: var(--cd-fg); height: auto; padding: 6px 10px;
+}
+html.comind-dark .ai-header .ai-title { color: var(--cd-fg); font-weight: 600; }
+html.comind-dark .ai-status { color: var(--cd-fg-dim); }
+html.comind-dark .ai-header .ai-btn-sm {
+  color: var(--cd-fg-dim); background: transparent; border-radius: 4px;
+}
+html.comind-dark .ai-header .ai-btn-sm:hover { background: var(--cd-bg-hover); color: var(--cd-fg); }
+html.comind-dark .ai-agent-label { color: var(--cd-fg); }
+html.comind-dark .ai-busy { color: #d7ba7d; }
+
+/* 消息区：编辑器底色 + 细滚动条 */
+html.comind-dark .ai-messages { background: var(--cd-bg-editor); padding: 12px 14px; }
+html.comind-dark .ai-messages:empty::before { color: var(--cd-fg-faint); }
+html.comind-dark .ai-messages::-webkit-scrollbar { width: 10px; }
+html.comind-dark .ai-messages::-webkit-scrollbar-thumb {
+  background: #424242; border-radius: 5px; border: 2px solid var(--cd-bg-editor);
+}
+html.comind-dark .ai-messages::-webkit-scrollbar-thumb:hover { background: #4f4f4f; }
+
+/* 气泡：助手不再是卡片，直接是正文；用户是右下角浅色块 */
+html.comind-dark .ai-bubble {
+  box-shadow: none; max-width: 92%; line-height: 1.65;
+}
+html.comind-dark .ai-bubble.assistant {
+  background: transparent; border: none; color: var(--cd-fg);
+  border-radius: 0; padding: 2px 0 10px 0;
+}
+html.comind-dark .ai-bubble.user {
+  background: #2b2b2b; color: var(--cd-fg);
+  border: 1px solid #3a3a3a; border-radius: 8px; padding: 7px 11px;
+}
+html.comind-dark .ai-bubble a { color: #4daafc; }
+html.comind-dark .ai-bubble strong { color: #e8e8e8; }
+html.comind-dark .ai-bubble code {
+  background: var(--cd-code-bg); color: var(--cd-code-fg);
+  border: 1px solid #2b2b2b; border-radius: 3px; padding: 1px 4px;
+  font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12px;
+}
+html.comind-dark .ai-bubble .ai-code {
+  background: var(--cd-code-bg); color: #d4d4d4; border: 1px solid var(--cd-border-soft);
+  border-radius: 6px; font-family: "SF Mono", Menlo, Consolas, monospace;
+}
+/* markdown 块元素 */
+html.comind-dark .ai-messages h1,
+html.comind-dark .ai-messages h2,
+html.comind-dark .ai-messages h3 { color: #e8e8e8; border-color: var(--cd-border); }
+html.comind-dark .ai-messages table { border-color: var(--cd-border); }
+html.comind-dark .ai-messages th {
+  background: var(--cd-bg-raise); color: var(--cd-fg); border-color: var(--cd-border);
+}
+html.comind-dark .ai-messages td {
+  background: var(--cd-bg-panel); color: var(--cd-fg); border-color: var(--cd-border);
+}
 html.comind-dark .ai-messages tr:nth-child(even) td { background: #2a2a2c; }
-html.comind-dark .ai-messages blockquote { background: #2d2d30; color: #a8a8a8; border-color: #3c3c3c; }
-html.comind-dark .ai-messages a { color: #4fc1ff; }
-html.comind-dark .ai-toolbar { background: #2d2d30; border-color: #3c3c3c; }
+html.comind-dark .ai-messages blockquote {
+  background: var(--cd-bg-raise); color: var(--cd-fg-dim);
+  border-left-color: var(--cd-accent);
+}
+html.comind-dark .ai-messages hr { border-color: var(--cd-border); }
+
+/* 工具调用行：VSCode 里是淡灰小字 */
+html.comind-dark .ai-tool-call {
+  background: transparent; color: var(--cd-fg-dim); border: none;
+  font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px;
+  padding: 2px 0; opacity: .9;
+}
+html.comind-dark .ai-thinking {
+  background: var(--cd-bg-raise); color: var(--cd-fg-dim);
+  border: 1px solid var(--cd-border-soft); border-radius: 6px;
+}
+html.comind-dark .ai-compacting { color: var(--cd-fg-dim); }
+
+/* 引用预览 / chip */
+html.comind-dark .ai-quote-preview {
+  background: var(--cd-bg-raise); border-color: var(--cd-border); color: var(--cd-fg-dim);
+}
+html.comind-dark .ai-quote-chip {
+  background: #37373d; color: var(--cd-fg); border: 1px solid var(--cd-border);
+}
+html.comind-dark .ai-quote-chip .x { color: var(--cd-fg-faint); }
+html.comind-dark .ai-msg-quote {
+  background: rgba(255,255,255,.05); border-left: 2px solid var(--cd-accent); color: var(--cd-fg-dim);
+}
+
+/* 工具条（模型/思考/功能按钮） */
+html.comind-dark .ai-toolbar {
+  background: var(--cd-bg-panel); border-top: 1px solid var(--cd-border-soft); padding: 5px 8px;
+}
 html.comind-dark .ai-model-select,
 html.comind-dark .ai-provider-select,
 html.comind-dark .ai-thinking-select {
-  background: #3c3c3c; color: #d4d4d4; border-color: #4a4a4a;
+  background: var(--cd-bg-input); color: var(--cd-fg);
+  border: 1px solid var(--cd-border); border-radius: 4px;
 }
-html.comind-dark .ai-stats-bar { background: #2d2d30; border-color: #3c3c3c; color: #9d9d9d; }
-html.comind-dark .ai-stats-total { color: #b0b0b0; border-color: #4a4a4a; }
-html.comind-dark .ai-input-area { background: #252526; border-color: #3c3c3c; }
-html.comind-dark .ai-input { color: #d4d4d4; }
-html.comind-dark .ai-input:empty::before { color: #6b6b6b; }
-html.comind-dark .ai-quote-chip { background: #3a3d41; color: #d4d4d4; border-color: #4a4a4a; }
-html.comind-dark .ai-quote-preview { background: #2d2d30; border-color: #3c3c3c; color: #b0b0b0; }
-html.comind-dark .ai-tool-call { background: #2d2d30; color: #9cdcfe; }
-html.comind-dark .ai-thinking { background: #2d2d30; border-color: #3c3c3c; color: #a8a8a8; }
-html.comind-dark .ai-fab { background: #0e639c; }
-html.comind-dark .ai-active { color: #4fc1ff; }
-html.comind-dark .ai-toast { background: #3c3c3c; color: #e8e8e8; }
-html.comind-dark .ai-node-menu { background: #252526; border-color: #454545; }
-html.comind-dark .ai-node-menu-item { color: #d4d4d4; }
+html.comind-dark .ai-model-select:focus,
+html.comind-dark .ai-provider-select:focus,
+html.comind-dark .ai-thinking-select:focus { border-color: var(--cd-accent); outline: none; }
+html.comind-dark .ai-tool-btn {
+  color: var(--cd-fg-dim); background: transparent; border: 1px solid transparent; border-radius: 4px;
+}
+html.comind-dark .ai-tool-btn:hover { background: var(--cd-bg-hover); color: var(--cd-fg); }
+html.comind-dark .ai-lock-btn { color: var(--cd-fg-dim); }
+
+/* 用量条：像状态栏 */
+html.comind-dark .ai-stats-bar {
+  background: var(--cd-bg-panel); border-top: 1px solid var(--cd-border-soft);
+  color: var(--cd-fg-faint); font-size: 11px;
+}
+html.comind-dark .ai-stats-total { color: var(--cd-fg-dim); border-left-color: var(--cd-border); }
+html.comind-dark .ai-stats.warn { color: #f48771; }
+
+/* 输入区：VSCode 那种圆角输入框 + 右下发送 */
+html.comind-dark .ai-input-area {
+  background: var(--cd-bg-panel); border-top: 1px solid var(--cd-border-soft); padding: 8px 10px 10px;
+}
+html.comind-dark .ai-input-wrap { padding: 0; }
+html.comind-dark .ai-input {
+  background: var(--cd-bg-input); color: var(--cd-fg);
+  border: 1px solid var(--cd-border); border-radius: 6px;
+  padding: 8px 10px; min-height: 38px; font-size: 13px;
+}
+html.comind-dark .ai-input:focus { border-color: var(--cd-accent); }
+html.comind-dark .ai-input:empty::before { color: var(--cd-fg-faint); }
+html.comind-dark .ai-input-buttons { padding: 6px 0 0; }
+html.comind-dark .ai-send {
+  background: var(--cd-accent); color: var(--cd-accent-fg);
+  border-radius: 4px; padding: 5px 16px; font-size: 12.5px;
+}
+html.comind-dark .ai-send:hover { background: #1f8ad2; }
+html.comind-dark .ai-abort { background: #a1260d; color: #fff; border-radius: 4px; }
+
+/* 悬浮球 / toast / 右键菜单 */
+html.comind-dark .ai-fab { background: var(--cd-accent); box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+html.comind-dark .ai-toast { background: #3c3c3c; color: #e8e8e8; border: 1px solid #4a4a4a; }
+html.comind-dark .ai-node-menu { background: var(--cd-bg-panel); border-color: #454545; }
+html.comind-dark .ai-node-menu-item { color: var(--cd-fg); }
 html.comind-dark .ai-node-menu-item:hover { background: #094771; color: #fff; }
+html.comind-dark .ai-empty, html.comind-dark .ai-hist-item { color: var(--cd-fg-dim); }
+html.comind-dark .ai-hist-item:hover { background: var(--cd-bg-hover); }
