@@ -713,3 +713,61 @@ html.comind-dark .ai-node-menu-item { color: var(--cd-fg); }
 html.comind-dark .ai-node-menu-item:hover { background: #094771; color: #fff; }
 html.comind-dark .ai-empty, html.comind-dark .ai-hist-item { color: var(--cd-fg-dim); }
 html.comind-dark .ai-hist-item:hover { background: var(--cd-bg-hover); }
+
+/* ── 深色第二版：对齐 Antigravity 面板的实际观感 ──
+ * 观察点（截取本机 VSCode 的 Antigravity 面板）：
+ *  - 用户发言是「左侧竖线 + 浅灰底」的引用块，不是右对齐气泡
+ *  - 助手发言是纯文本流，用 "1. xxx" 这种编号加粗标题分段
+ *  - 行内代码：灰底 + 小圆角 + 等宽
+ *  - 底部输入区：一行放「+ / 模型选择器 / 麦克风 / 圆形蓝色发送」
+ *  - 整体行高更松（约 1.7），消息间不留气泡间距
+ */
+html.comind-dark .ai-panel { width: 540px; }
+
+/* 用户消息：左侧竖线引用块 */
+html.comind-dark .ai-bubble.user {
+  margin-left: 0; margin-right: 0;
+  background: rgba(255, 255, 255, .04);
+  border: none; border-left: 2px solid #5a5a5a;
+  border-radius: 0 4px 4px 0;
+  color: #c8c8c8; padding: 8px 12px; max-width: 100%;
+}
+
+/* 助手消息：纯文本流，行高更松 */
+html.comind-dark .ai-bubble.assistant {
+  max-width: 100%; line-height: 1.72; padding: 4px 0 12px;
+}
+
+/* 助手消息里的编号标题（"1. xxx"）和加粗行，拉开层级 */
+html.comind-dark .ai-bubble.assistant strong { color: #e6e6e6; }
+html.comind-dark .ai-bubble.assistant p { margin: 0 0 8px; }
+html.comind-dark .ai-bubble.assistant ol,
+html.comind-dark .ai-bubble.assistant ul { padding-left: 18px; margin: 4px 0 10px; }
+html.comind-dark .ai-bubble.assistant li { margin: 3px 0; }
+
+/* 行内代码：灰底小圆角等宽 */
+html.comind-dark .ai-bubble code {
+  background: #2d2d30; color: #d7ba7d; border: none; border-radius: 4px;
+  padding: 1.5px 5px; font-size: 12px;
+}
+
+/* 输入区：贴底一行（+ / 模型 / 麦克风 / 圆形发送） */
+html.comind-dark .ai-input-area { padding: 8px 10px 10px; }
+html.comind-dark .ai-input-buttons { align-items: center; }
+html.comind-dark .ai-send {
+  width: 30px; height: 30px; padding: 0; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 0; position: relative;
+}
+html.comind-dark .ai-send::after {
+  content: "↑"; font-size: 15px; font-weight: 700; line-height: 1;
+}
+html.comind-dark .ai-abort {
+  width: 30px; height: 30px; padding: 0; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 0;
+}
+html.comind-dark .ai-abort::after { content: "■"; font-size: 11px; }
+
+/* 顶部：会话标题更突出，操作按钮弱化 */
+html.comind-dark .ai-agent-label { font-weight: 600; color: #e6e6e6; }
+html.comind-dark .ai-header .ai-title { color: #cccccc; font-size: 12.5px; letter-spacing: .2px; }
