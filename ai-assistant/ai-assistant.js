@@ -2321,6 +2321,11 @@
     btn.classList.toggle("ai-dark-on", !!dark);
     btn.title = t("darkMode") + (dark ? " ✓" : "");
   }
+  function syncRootDarkClass(dark) {
+    // AI 面板是挂在 body 下的独立 DOM，拿不到 Vue 组件的 .isDark 类，
+    // 用 <html> 上的根类驱动自己的深色皮肤
+    document.documentElement.classList.toggle("comind-dark", !!dark);
+  }
   function toggleDarkMode() {
     const store = appStore();
     if (!store) { toast(t("darkMode") + " ✗"); return; }
@@ -2329,6 +2334,7 @@
     store.commit("setLocalConfig", { isDark: next });
     applyCanvasDark(next);
     renderDarkButton(next);
+    syncRootDarkClass(next);
     toast(next ? t("darkOn") : t("darkOff"));
   }
   // 页面加载时同步：文件里存的是深色就直接用深色
@@ -2337,6 +2343,7 @@
     if (!store) return;
     const dark = !!store.state.localConfig.isDark;
     renderDarkButton(dark);
+    syncRootDarkClass(dark);
     if (dark) applyCanvasDark(true);
   }
 

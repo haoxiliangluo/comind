@@ -535,3 +535,46 @@
 
 /* ── 深色模式按钮（AI 面板工具栏）── */
 .ai-dark-on { background: #2b2b2b !important; border-color: #444 !important; }
+
+/* ══════════════════════════════════════════════════════════════
+   深色模式（VSCode Dark+ 配色）
+   由 ai-assistant.js 在 <html> 上切 .comind-dark 类驱动。
+   CoMind 的 Vue 组件各自有 .isDark 样式（localConfig.isDark 控制），
+   但 AI 面板是挂在 body 下的独立 DOM，只能自己维护一套。
+   ══════════════════════════════════════════════════════════════ */
+html.comind-dark .ai-panel { background: #252526; color: #d4d4d4; border-color: #3c3c3c; }
+html.comind-dark .ai-header { background: #2d2d30; border-color: #3c3c3c; color: #d4d4d4; }
+html.comind-dark .ai-header .ai-btn-sm,
+html.comind-dark .ai-tool-btn { color: #d4d4d4; }
+html.comind-dark .ai-header .ai-btn-sm:hover { background: #3e3e42; }
+html.comind-dark .ai-messages { background: #1e1e1e; }
+html.comind-dark .ai-bubble.assistant { background: #252526; color: #d4d4d4; border-color: #3c3c3c; }
+html.comind-dark .ai-bubble.user { background: #0e639c; color: #fff; }
+html.comind-dark .ai-bubble code { background: rgba(255,255,255,.1); color: #ce9178; }
+html.comind-dark .ai-bubble .ai-code { background: #1b1b1b; color: #d4d4d4; }
+html.comind-dark .ai-messages th { background: #2d2d30; color: #d4d4d4; border-color: #3c3c3c; }
+html.comind-dark .ai-messages td { background: #252526; color: #d4d4d4; border-color: #3c3c3c; }
+html.comind-dark .ai-messages tr:nth-child(even) td { background: #2a2a2c; }
+html.comind-dark .ai-messages blockquote { background: #2d2d30; color: #a8a8a8; border-color: #3c3c3c; }
+html.comind-dark .ai-messages a { color: #4fc1ff; }
+html.comind-dark .ai-toolbar { background: #2d2d30; border-color: #3c3c3c; }
+html.comind-dark .ai-model-select,
+html.comind-dark .ai-provider-select,
+html.comind-dark .ai-thinking-select {
+  background: #3c3c3c; color: #d4d4d4; border-color: #4a4a4a;
+}
+html.comind-dark .ai-stats-bar { background: #2d2d30; border-color: #3c3c3c; color: #9d9d9d; }
+html.comind-dark .ai-stats-total { color: #b0b0b0; border-color: #4a4a4a; }
+html.comind-dark .ai-input-area { background: #252526; border-color: #3c3c3c; }
+html.comind-dark .ai-input { color: #d4d4d4; }
+html.comind-dark .ai-input:empty::before { color: #6b6b6b; }
+html.comind-dark .ai-quote-chip { background: #3a3d41; color: #d4d4d4; border-color: #4a4a4a; }
+html.comind-dark .ai-quote-preview { background: #2d2d30; border-color: #3c3c3c; color: #b0b0b0; }
+html.comind-dark .ai-tool-call { background: #2d2d30; color: #9cdcfe; }
+html.comind-dark .ai-thinking { background: #2d2d30; border-color: #3c3c3c; color: #a8a8a8; }
+html.comind-dark .ai-fab { background: #0e639c; }
+html.comind-dark .ai-active { color: #4fc1ff; }
+html.comind-dark .ai-toast { background: #3c3c3c; color: #e8e8e8; }
+html.comind-dark .ai-node-menu { background: #252526; border-color: #454545; }
+html.comind-dark .ai-node-menu-item { color: #d4d4d4; }
+html.comind-dark .ai-node-menu-item:hover { background: #094771; color: #fff; }
