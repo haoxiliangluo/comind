@@ -66,12 +66,16 @@ function Get-WritableDirectory([string[]]$Candidates) {
     Fail 'No writable data directory was found.'
 }
 
-function Ensure-Command([string]$Name, [string]$WingetId, [string]$DisplayName, [string[]]$Fallbacks) {
+function Find-CommandOrFallback([string]$Name, [string[]]$Fallbacks) {
     $path = Get-CommandPath $Name
     if ($path) {
         return $path
     }
-    $path = Resolve-Executable $Fallbacks
+    return (Resolve-Executable $Fallbacks)
+}
+
+function Ensure-Command([string]$Name, [string]$WingetId, [string]$DisplayName, [string[]]$Fallbacks) {
+    $path = Find-CommandOrFallback $Name $Fallbacks
     if ($path) {
         return $path
     }
@@ -79,11 +83,7 @@ function Ensure-Command([string]$Name, [string]$WingetId, [string]$DisplayName, 
     if ($winget) {
         Write-Info "$DisplayName not found, installing via winget: $WingetId"
         & winget install --id $WingetId -e --accept-package-agreements --accept-source-agreements | Out-Host
-        $path = Get-CommandPath $Name
-        if ($path) {
-            return $path
-        }
-        $path = Resolve-Executable $Fallbacks
+        $path = Find-CommandOrFallback $Name $Fallbacks
         if ($path) {
             return $path
         }
@@ -91,14 +91,19 @@ function Ensure-Command([string]$Name, [string]$WingetId, [string]$DisplayName, 
     Fail "$DisplayName is required. Install it manually, or make winget available and rerun this script."
 }
 
-$Python = Ensure-Command 'python' 'Python.Python.3.12' 'Python' @(
+$env:PYTHONUTF8 = '1'
+$PythonFallbacks = @(
     "$env:LocalAppData\Programs\Python\Python312\python.exe",
     "$env:LocalAppData\Programs\Python\Python313\python.exe",
     "$env:ProgramFiles\Python312\python.exe",
     "$env:ProgramFiles\Python313\python.exe"
 )
+$Python = Find-CommandOrFallback 'python' $PythonFallbacks
 if (-not $Python) {
-    $Python = Ensure-Command 'py' 'Python.Python.3.12' 'Python launcher' @()
+    $Python = Find-CommandOrFallback 'py' @()
+}
+if (-not $Python) {
+    $Python = Ensure-Command 'python' 'Python.Python.3.12' 'Python' $PythonFallbacks
 }
 
 $Node = Ensure-Command 'node' 'OpenJS.NodeJS.LTS' 'Node.js' @(
@@ -147,6 +152,7 @@ $VenvPython = Join-Path $Venv 'Scripts\python.exe'
 if (-not (Test-Path $VenvPython)) {
     Write-Info 'Creating virtual environment...'
     & $Python -m venv $Venv
+    if ($LASTEXITCODE -ne 0) { Fail 'python -m venv failed.' }
 }
 
 Write-Info 'Installing backend dependencies...'
@@ -159,25 +165,48 @@ if (-not $Requirements) {
     Fail 'requirements.txt not found. Expected windows\requirements.txt.'
 }
 & $VenvPython -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { Fail 'pip upgrade failed.' }
 & $VenvPython -m pip install -r $Requirements
+if ($LASTEXITCODE -ne 0) { Fail 'pip install requirements failed.' }
 $DevRequirements = @(
     (Join-Path $ScriptsDir 'requirements-dev.txt'),
     (Join-Path $Root 'requirements-dev.txt')
 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if ($DevRequirements) {
     & $VenvPython -m pip install -r $DevRequirements
+    if ($LASTEXITCODE -ne 0) { Fail 'pip install dev requirements failed.' }
 }
 
 $PiRuntime = Join-Path $DataRoot 'pi-runtime'
 $LocalPi = Join-Path $PiRuntime 'node_modules\.bin\pi.cmd'
 Write-Info "Installing pi coding agent into $PiRuntime..."
 & $Npm install --prefix $PiRuntime --no-audit --fund=false @earendil-works/pi-coding-agent | Out-Host
+if ($LASTEXITCODE -ne 0) { Fail 'npm install pi-coding-agent failed.' }
 if (-not (Test-Path $LocalPi)) {
     Fail "pi command was not installed at $LocalPi"
 }
 $env:PI_BIN = $LocalPi
 
+$PiResourcesScript = Join-Path $Root 'scripts\install_pi_resources.py'
+if (Test-Path -LiteralPath $PiResourcesScript) {
+    & $VenvPython $PiResourcesScript $Root
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn 'pi resources install failed (skills/MCP bridges); continuing.'
+    }
+}
+
 Write-Info 'Building web assets...'
+$SimpleMindMapDir = Join-Path $Root 'simple-mind-map'
+if (Test-Path (Join-Path $SimpleMindMapDir 'package-lock.json')) {
+    Push-Location $SimpleMindMapDir
+    try {
+        & $Npm ci --omit=dev --no-audit --fund=false
+        if ($LASTEXITCODE -ne 0) { Fail 'simple-mind-map npm ci failed.' }
+    }
+    finally {
+        Pop-Location
+    }
+}
 Push-Location (Join-Path $Root 'web')
 try {
     if (Test-Path (Join-Path $Root 'web\package-lock.json')) {
@@ -185,65 +214,21 @@ try {
     } else {
         & $Npm install --no-audit --fund=false
     }
+    if ($LASTEXITCODE -ne 0) { Fail 'web npm install/ci failed.' }
     & $Npm run build
+    if ($LASTEXITCODE -ne 0) { Fail 'web npm run build failed.' }
 }
 finally {
     Pop-Location
 }
-
-$PidFile = Join-Path $DataRoot 'comind.pid'
-$LogFile = Join-Path $DataRoot 'comind.log'
-if (Test-Path $PidFile) {
-    try {
-        $OldPid = [int](Get-Content $PidFile -ErrorAction Stop | Select-Object -First 1)
-        Stop-Process -Id $OldPid -Force -ErrorAction Stop
-        Write-Info "Stopped previous instance $OldPid"
-    }
-    catch {
-        Write-Warn 'No running instance to stop.'
-    }
-    Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
-}
-
-$env:SMM_PORT = '8789'
-$env:SMM_DATA_DIR = $DataRoot
-$env:SMM_MAP_DIR = $MapRoot
-$env:SMM_CHAT_SESSION_DIR = $SessionRoot
-$piShim = $LocalPi
 
 if ($NoLaunch) {
     Write-Info 'Build completed. No backend launched because -NoLaunch was set.'
     exit 0
 }
 
-Write-Info 'Starting backend...'
-$Process = Start-Process -FilePath $VenvPython -ArgumentList 'backend.py' -WorkingDirectory $Root -PassThru -WindowStyle Hidden
-
-$Url = "http://127.0.0.1:$($env:SMM_PORT)"
-for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 500
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$Url/api/version" -TimeoutSec 2 | Out-Null
-        break
-    }
-    catch {
-    }
-}
-
-$ListenerPid = Get-ListeningPid $env:SMM_PORT
-if (-not $ListenerPid) {
-    $ListenerPid = $Process.Id
-}
-try {
-    $ListenerPid | Set-Content $PidFile -ErrorAction Stop
-}
-catch {
-    Write-Warn "Could not write pid file: $PidFile"
-}
-if ($piShim) {
-    Write-Info "Using pi shim: $piShim"
+& (Join-Path $ScriptsDir 'start.ps1') -NoBrowser
+if ($LASTEXITCODE -ne 0) {
+    Fail 'Failed to start backend via windows\start.ps1.'
 }
 Write-Info 'Deployment complete.'
-Write-Info 'Open http://127.0.0.1:8789'
-Write-Info "PID: $ListenerPid"
-Write-Info "Logs: $LogFile"

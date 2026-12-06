@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, hao-comind]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -31,6 +31,26 @@ jobs:
 
       - name: Frontend build
         run: cd web && npm run build
+
+  ci-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          pip install -r windows/requirements.txt -r windows/requirements-dev.txt
+
+      - name: Backend tests (pytest)
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = '1'
+          pytest
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -95,7 +115,9 @@ jobs:
       - name: Build frontend assets (web/)
         shell: pwsh
         run: |
-          cd web
+          cd simple-mind-map
+          npm ci --omit=dev --no-audit --fund=false
+          cd ../web
           npm ci --no-audit --fund=false
           npm run build
 

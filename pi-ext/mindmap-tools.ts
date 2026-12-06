@@ -5,7 +5,7 @@ import { Type } from "typebox";
 // 不再硬编码 8789（那是打包版实例，与浏览器在用的实例不是同一个进程，
 // 读接口会命中另一份 _map_state → 看不到用户画布上的编辑）。
 const API_BASE =
-  process.env.SMM_API_BASE || `http://localhost:${process.env.SMM_PORT || "8790"}`;
+  process.env.SMM_API_BASE || `http://127.0.0.1:${process.env.SMM_PORT || "8789"}`;
 const MAP_KEY = process.env.MAP_KEY || "";
 const BRANCH_UID = process.env.BRANCH_UID || "";
 const K = encodeURIComponent(MAP_KEY);
@@ -13,11 +13,15 @@ const B = encodeURIComponent(BRANCH_UID);
 
 async function apiFetch(path: string, init?: RequestInit): Promise<string> {
   const url = `${API_BASE}${path}`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(30000), ...init });
-  if (!resp.ok) {
-    return JSON.stringify({ error: `HTTP ${resp.status}`, url, body: await resp.text().catch(() => "") });
+  try {
+    const resp = await fetch(url, { signal: AbortSignal.timeout(30000), ...init });
+    if (!resp.ok) {
+      return JSON.stringify({ error: `HTTP ${resp.status}`, url, body: await resp.text().catch(() => "") });
+    }
+    return await resp.text();
+  } catch (err) {
+    return JSON.stringify({ error: String(err), url });
   }
-  return resp.text();
 }
 
 function truncate(text: string, maxLen: number = 8000): string {
@@ -91,7 +95,9 @@ export default function (pi: ExtensionAPI) {
     name: "list_agents",
     label: "List Agents",
     description:
-      "列出某张脑图上的 AI 助理（root + 各分支）：branch_uid、分支名、是否正在回复。ask_agent 的 branch_uid 从这里取。可跨脑图查（只读）。",
+      "列出某张脑图上的 AI 助理（root + 各分支）：handle 短码、branch_uid、分支名、是否正在回复。" +
+      "handle 是给人用的短标识（如 @ns0e0）——用户说“@ns0e0 那个助理”时直接拿它调其它工具。" +
+      "ask_agent 的 branch_uid / handle 从这里取。可跨脑图查（只读）。",
     parameters: Type.Object({
       map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图" })),
     }),
@@ -118,6 +124,9 @@ export default function (pi: ExtensionAPI) {
       branch_uid: Type.Optional(Type.String({
         description: "目标助理的 branch_uid（来自 list_agents；省略或空串 = 该图 root 助理）",
       })),
+      handle: Type.Optional(Type.String({
+        description: "目标助理短码（如 @ns0e0，来自 list_agents / 用户双击分支标签复制），与 branch_uid 二选一",
+      })),
       tried: Type.Optional(Type.String({ description: "你已经试过什么、各自结果如何" })),
       blocker: Type.Optional(Type.String({ description: "具体卡在哪：报错原文 / 不一致的现象 / 复现步骤" })),
       evidence: Type.Optional(Type.String({ description: "证据：文件:行、节点 uid、命令、日志片段" })),
@@ -130,6 +139,7 @@ export default function (pi: ExtensionAPI) {
         goal: string;
         ask: string;
         branch_uid?: string;
+        handle?: string;
         tried?: string;
         blocker?: string;
         evidence?: string;
@@ -139,9 +149,26 @@ export default function (pi: ExtensionAPI) {
     ) {
       const target = String(params.map_key || MAP_KEY).trim();
       const wait = Math.min(Math.max(Number(params.timeout) || 300, 30), 1800);
+      // 短码 → branch_uid：用户说“@ns0e0 那个助理”时不用背 UUID
+      let branch = String(params.branch_uid || "").trim();
+      const handle = String(params.handle || "").trim().replace(/^@/, "");
+      if (handle && !branch) {
+        const rr = await apiFetch(
+          `/api/agent/resolve?map_key=${encodeURIComponent(target)}&handle=${encodeURIComponent(handle)}`,
+        );
+        try {
+          const parsed = JSON.parse(rr);
+          if (parsed && parsed.error) {
+            return { content: [{ type: "text" as const, text: rr }], details: {} };
+          }
+          branch = String(parsed.branch_uid || "");
+        } catch (_) {
+          return { content: [{ type: "text" as const, text: rr }], details: {} };
+        }
+      }
       const body = {
         map_key: target,
-        branch_uid: String(params.branch_uid || "").trim(),
+        branch_uid: branch,
         timeout: wait,
         brief: {
           goal: params.goal || "",
@@ -208,20 +235,45 @@ export default function (pi: ExtensionAPI) {
       .replace(/>/g, "&gt;");
   }
 
+  function parseOutlineLine(line: string): { indent: number; uid: string; text: string } {
+    const indent = line.match(/^\s*/)?.[0].length || 0;
+    const uidMatch = line.match(/\s+#([^\s〔\[]+)/);
+    const uid = uidMatch ? uidMatch[1] : "";
+    const text = line
+      .replace(/^\s*-\s*/, "")
+      .replace(/\s+#[^\s〔\[]+.*$/, "")
+      .replace(/\s*\[\d+子\].*$/, "")
+      .trim();
+    return { indent, uid, text };
+  }
+
+  function parseApplyError(raw: string): string | null {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed?.error) return String(parsed.error);
+      if (Array.isArray(parsed?.errors) && parsed.errors.length > 0 && !parsed.applied) {
+        return String(parsed.errors[0]);
+      }
+    } catch {}
+    return null;
+  }
+
   /** 从 outline 文本里找某节点下的直接子节点（只解析一层）。 */
   function directChildren(outline: string, parentUid: string): { text: string; uid: string }[] {
     const lines = outline.split("\n");
     let depth = -1;
+    let childIndent = -1;
     const out: { text: string; uid: string }[] = [];
     for (const line of lines) {
-      const indent = line.match(/^\s*/)?.[0].length || 0;
-      const uidMatch = line.match(/#([0-9a-f-]{36})\s*$/);
-      const ownUid = line.match(/#([0-9a-f-]{36})/)?.[1] || "";
-      const text = line.replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
-      if (!uidMatch && ownUid === parentUid) { depth = indent; continue; }
-      if (depth === -1) continue;
+      if (!line.trim()) continue;
+      const { indent, uid, text } = parseOutlineLine(line);
+      if (depth === -1) {
+        if (uid === parentUid) depth = indent;
+        continue;
+      }
       if (indent <= depth) break;
-      if (ownUid) out.push({ text, uid: ownUid });
+      if (childIndent === -1) childIndent = indent;
+      if (indent === childIndent && uid) out.push({ text, uid });
     }
     return out;
   }
@@ -245,6 +297,32 @@ export default function (pi: ExtensionAPI) {
     }
     return { collabUid: collab.uid, sections };
   }
+
+  // Tool: get_agent_history — 用短码快速看某个助理到底聊了什么
+  pi.registerTool({
+    name: "get_agent_history",
+    label: "Get Agent History",
+    description:
+      "读某个 AI 助理的聊天记录（按 handle 短码或 branch_uid），返回其节点路径 + 最近若干条消息。" +
+      "用户说“@ns0e0 那个助理在聊什么”时用它，不要让对方读完整会话文件。" +
+      "可跨脑图（传 map_key）。",
+    parameters: Type.Object({
+      handle: Type.Optional(Type.String({ description: "助理短码（如 @ns0e0 / ns0e0，来自 list_agents 或双击分支标签复制）" })),
+      branch_uid: Type.Optional(Type.String({ description: "或用 branch_uid 指定（与 handle 二选一）" })),
+      map_key: Type.Optional(Type.String({ description: "目标脑图文件名；省略 = 当前这张图" })),
+      limit: Type.Optional(Type.Number({ description: "返回最近多少条消息，默认 30，上限 200" })),
+    }),
+    async execute(_toolCallId: string, params: { handle?: string; branch_uid?: string; map_key?: string; limit?: number }) {
+      const target = String(params.map_key || MAP_KEY).trim();
+      const q =
+        `map_key=${encodeURIComponent(target)}` +
+        `&handle=${encodeURIComponent(String(params.handle || "").trim())}` +
+        `&branch=${encodeURIComponent(String(params.branch_uid || "").trim())}` +
+        `&limit=${Number(params.limit) || 30}`;
+      const raw = await apiFetch(`/api/agent/history?${q}`);
+      return { content: [{ type: "text" as const, text: truncate(raw, 14000) }], details: {} };
+    },
+  });
 
   // Tool: open_collab — 在目标节点下建（或复用）协作台四栏模板
   pi.registerTool({
@@ -292,15 +370,31 @@ export default function (pi: ExtensionAPI) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key: MAP_KEY, ops, branch_uid: BRANCH_UID }),
       });
-      const after = await findCollab(target);
+      const err = parseApplyError(raw);
+      const after = err ? null : await findCollab(target);
+      if (err || !after) {
+        return {
+          isError: true,
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              created: false,
+              node_uid: target,
+              error: err || "协作台创建失败",
+              apply: truncate(raw, 800),
+            }),
+          }],
+          details: {},
+        };
+      }
       return {
         content: [{
           type: "text" as const,
           text: JSON.stringify({
             created: true,
             node_uid: target,
-            collab_uid: after?.collabUid || "",
-            sections: after?.sections || {},
+            collab_uid: after.collabUid,
+            sections: after.sections,
             apply: truncate(raw, 800),
           }),
         }],
@@ -375,6 +469,14 @@ export default function (pi: ExtensionAPI) {
           branch_uid: BRANCH_UID,
         }),
       });
+      const err = parseApplyError(raw);
+      if (err) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: JSON.stringify({ ok: false, node_uid: nodeUid, section, error: err, apply: truncate(raw, 600) }) }],
+          details: {},
+        };
+      }
       return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, node_uid: nodeUid, section, entry, apply: truncate(raw, 600) }) }], details: {} };
     },
   });
@@ -399,37 +501,42 @@ export default function (pi: ExtensionAPI) {
       const found: any[] = [];
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const indent = line.match(/^\s*/)?.[0].length || 0;
-        const ownUid = line.match(/#([0-9a-f-]{36})/)?.[1] || "";
-        const text = line.replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
+        if (!line.trim()) continue;
+        const { indent, uid: ownUid, text } = parseOutlineLine(line);
         if (text !== COLLAB_TITLE || !ownUid) continue;
         // 向上一层找挂载节点
         let parentText = "";
         let parentUid = "";
         for (let j = i - 1; j >= 0; j--) {
-          const pIndent = lines[j].match(/^\s*/)?.[0].length || 0;
-          if (pIndent < indent) {
-            parentText = lines[j].replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
-            parentUid = lines[j].match(/#([0-9a-f-]{36})/)?.[1] || "";
+          if (!lines[j].trim()) continue;
+          const p = parseOutlineLine(lines[j]);
+          if (p.indent < indent) {
+            parentText = p.text;
+            parentUid = p.uid;
             break;
           }
         }
         const sections: Record<string, { count: number; last: string }> = {};
         let sectionIndent = -1;
+        let itemIndent = -1;
         let current = "";
         for (let j = i + 1; j < lines.length; j++) {
-          const sIndent = lines[j].match(/^\s*/)?.[0].length || 0;
+          if (!lines[j].trim()) continue;
+          const { indent: sIndent, text: sText } = parseOutlineLine(lines[j]);
           if (sIndent <= indent) break;
-          const sText = lines[j].replace(/^\s*-\s*/, "").replace(/\s*#[0-9a-f-]{36}.*$/, "").replace(/\s*\[\d+子\].*$/, "").trim();
-          if (COLLAB_SECTIONS.includes(sText)) {
+          if (COLLAB_SECTIONS.includes(sText) && (sectionIndent === -1 || sIndent === sectionIndent)) {
             sectionIndent = sIndent;
+            itemIndent = -1;
             current = sText;
             sections[current] = { count: 0, last: "" };
             continue;
           }
           if (current && sIndent > sectionIndent) {
-            sections[current].count += 1;
-            sections[current].last = sText;
+            if (itemIndent === -1) itemIndent = sIndent;
+            if (sIndent === itemIndent) {
+              sections[current].count += 1;
+              sections[current].last = sText;
+            }
           }
         }
         found.push({ parent: parentText, parent_uid: parentUid, collab_uid: ownUid, sections });
@@ -460,7 +567,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId: string, params: { uid: string; map_key?: string }) {
       const target = String((params && params.map_key) || "").trim();
-      if (target && target !== MAP_KEY) {
+      if (target) {
         const raw = await apiFetch(
           `/api/mindmap/peek_subtree?key=${encodeURIComponent(target)}&uid=${encodeURIComponent(params.uid)}`,
         );

@@ -84,8 +84,7 @@ function Copy-Tree([string]$Source, [string]$Destination) {
 }
 
 function Resolve-SystemTar {
-    # 必须用 Windows 自带 bsdtar：Git for Windows 的 /usr/bin/tar 会把
-    # "C:\..." 路径当 URL 主机名解析（Cannot connect to C:），导致打包失败
+    # Must use Windows built-in bsdtar: Git for Windows /usr/bin/tar interprets "C:\..." as a remote host.
     foreach ($cand in @(
         (Join-Path $env:SystemRoot 'System32\tar.exe'),
         (Join-Path $env:SystemRoot 'Sysnative\tar.exe')
@@ -344,6 +343,7 @@ Write-Info 'Building CoMind.exe with PyInstaller...'
     --name CoMind `
     --distpath $PyDist `
     --workpath $PyWork `
+    --exclude-module pytest `
     --add-data "dist;dist" `
     --add-data "ai-assistant;ai-assistant" `
     --add-data "pi-ext;pi-ext" `
@@ -362,6 +362,25 @@ if (-not (Test-Path (Join-Path $BuiltExeDir 'CoMind.exe'))) {
 
 Write-Info "Preparing user package: $UserRoot"
 Copy-Tree $BuiltExeDir $UserRoot
+
+$SkillsSrc = Join-Path $Root 'skills'
+if (Test-Path $SkillsSrc) {
+    Copy-Tree $SkillsSrc (Join-Path $UserRoot 'skills')
+}
+$McpSrc = Join-Path $Root 'mcp'
+if (Test-Path $McpSrc) {
+    $McpDest = Join-Path $UserRoot 'mcp'
+    New-Item -ItemType Directory -Force -Path $McpDest | Out-Null
+    Get-ChildItem -Path $McpSrc -File | Where-Object { $_.Extension -in @('.py', '.md') } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $McpDest -Force
+    }
+}
+$PiResPy = Join-Path $Root 'scripts\install_pi_resources.py'
+if (Test-Path $PiResPy) {
+    $ScriptsDest = Join-Path $UserRoot 'scripts'
+    New-Item -ItemType Directory -Force -Path $ScriptsDest | Out-Null
+    Copy-Item -LiteralPath $PiResPy -Destination $ScriptsDest -Force
+}
 
 $NodeDir = Join-Path $UserRoot 'n'
 if ($NodeZip) {
@@ -462,13 +481,14 @@ Set-Content -Encoding ASCII -Path (Join-Path $UserRoot 'Start CoMind.cmd') -Valu
     'setlocal',
     'cd /d "%~dp0"',
     'set PYTHONUTF8=1',
+    'if not defined SMM_PORT set SMM_PORT=8789',
     'start "" "%~dp0CoMind.exe"'
 )
 
 Set-Content -Encoding ASCII -Path (Join-Path $UserRoot 'Stop CoMind.cmd') -Value @(
     '@echo off',
     'setlocal',
-    'for /f "tokens=5" %%p in (''netstat -ano ^| findstr ":8789 " ^| findstr "LISTENING"'') do taskkill /PID %%p /F >nul 2>nul',
+    'for /f "tokens=5" %%p in (''netstat -ano ^| findstr ":8789 " ^| findstr "LISTENING"'') do taskkill /PID %%p /T /F >nul 2>nul',
     'echo CoMind stopped.',
     'pause'
 )

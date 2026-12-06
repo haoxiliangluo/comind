@@ -12,7 +12,7 @@ GitHub Copilot、Claude Desktop、Cursor、Zed、Dify、n8n……同一份 serve
 - **零依赖**：只用 Python 标准库，不需要 `pip install mcp`
 - **双传输**：`stdio`（本地 CLI 客户端，默认）+ `Streamable HTTP`（web/远程/容器里的客户端），
   协议层同一份逻辑，行为一致
-- **薄转发**：所有操作打到本机 comind 服务（默认 `127.0.0.1:8790`），脑图逻辑只有一份
+- **薄转发**：所有操作打到本机 comind 服务（默认 `127.0.0.1:8789`），脑图逻辑只有一份
 - **只读 + 委派**：本 server **不暴露任何写工具**。外部 AI 看得见、改不了；改图统一走
   `ask_agent` 交给脑图里的助理执行，写入留在助理的会话里可追溯
 
@@ -25,12 +25,13 @@ GitHub Copilot、Claude Desktop、Cursor、Zed、Dify、n8n……同一份 serve
 | `get_mindmap` | ✅ | 骨架（全部节点 + #uid，文本截断 60 字），大图导航入口 |
 | `get_subtree` | ✅ | 某个 uid 的完整子树（不截断），含面包屑路径 |
 | `get_background` | ✅ | 这张脑图的背景说明（主题/上下文/目标） |
-| `list_agents` | ✅ | 列这张图上的 AI 助理（root + 各分支节点），给出 `branch_uid` |
+| `list_agents` | ✅ | 列这张图上的 AI 助理（root + 各分支节点），给出 `branch_uid` 与 `@handle` |
+| `get_agent_history` | ✅ | 按 `@handle` 或 `branch_uid` 读某个助理的聊天记录 |
 | `ask_agent` | 委派 | **唯一的写入途径**：把任务交给指定助理执行（它可调研、思考、直接改图），同步返回回复 + 结构化回执 |
 
 ### 交接包是强制的，不是建议
 
-`ask_agent` 的入参不是自由文本，而是五个字段（后端缺一个就 400，不给默认值）：
+`ask_agent` 的入参不是自由文本，而是五个字段（**`goal` 和 `ask` 必填**，缺一个就 400；其余三个可选）：
 
 ```jsonc
 {
@@ -97,14 +98,14 @@ Codex: search_nodes("Q2 分支") → get_subtree(uid)
 HTTP 模式启动：
 
 ```bash
-python3 /home/movexbot/CoMind/mcp/comind_mcp.py --transport http --port 8799 --token 你的密钥
+python3 <CoMind>/mcp/comind_mcp.py --transport http --port 8799 --token 你的密钥
 # 端点：http://127.0.0.1:8799/mcp
 ```
 
 - 实现了 Streamable HTTP：`POST /mcp` 收发 JSON-RPC，`Accept: text/event-stream` 时走 SSE，
   通知回 `202`，`GET` 回 `405`（本 server 不主动推送），`DELETE` 终止会话
-- 设了 `--token` 就必须带 `Authorization: Bearer <token>`；只在 `127.0.0.1` 监听时可以不设
-- 支持批量请求、CORS 预检，浏览器端也能直连
+- 设了 `--token` 就必须带 `Authorization: Bearer <token>`；默认仅允许本机 `Origin`/`Host`，监听非本机地址必须配 `--token`
+- 支持批量请求；浏览器跨域需显式传 `--cors-origin` 白名单（默认不开放）
 
 客户端侧（Antigravity 为例，其他客户端同理只是字段名不同）：
 
@@ -119,14 +120,14 @@ agy mcp add --type http comind http://127.0.0.1:8799/mcp
 ### Antigravity CLI
 
 ```bash
-agy mcp add comind python3 /home/movexbot/CoMind/mcp/comind_mcp.py
+agy mcp add comind python3 <CoMind>/mcp/comind_mcp.py
 agy mcp list
 ```
 
 ### Codex CLI
 
 ```bash
-codex mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
+codex mcp add comind -- python3 <CoMind>/mcp/comind_mcp.py
 codex mcp list
 ```
 
@@ -135,13 +136,13 @@ codex mcp list
 ```toml
 [mcp_servers.comind]
 command = "python3"
-args = ["/home/movexbot/CoMind/mcp/comind_mcp.py"]
+args = ["<CoMind>/mcp/comind_mcp.py"]
 ```
 
 ### GitHub Copilot CLI
 
 ```bash
-copilot mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
+copilot mcp add comind -- python3 <CoMind>/mcp/comind_mcp.py
 ```
 
 或写进它读的 `mcp.json`：
@@ -151,8 +152,8 @@ copilot mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
   "mcpServers": {
     "comind": {
       "command": "python3",
-      "args": ["/home/movexbot/CoMind/mcp/comind_mcp.py"],
-      "env": { "SMM_PORT": "8790" }
+      "args": ["<CoMind>/mcp/comind_mcp.py"],
+      "env": { "SMM_PORT": "8789" }
     }
   }
 }
@@ -167,7 +168,7 @@ copilot mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
   "mcpServers": {
     "comind": {
       "command": "python3",
-      "args": ["/home/movexbot/CoMind/mcp/comind_mcp.py"]
+      "args": ["<CoMind>/mcp/comind_mcp.py"]
     }
   }
 }
@@ -176,7 +177,7 @@ copilot mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
 ### pi（CoMind 自己的 agent 运行时）
 
 ```bash
-pi mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
+pi mcp add comind -- python3 <CoMind>/mcp/comind_mcp.py
 ```
 
 > 注意：CoMind 的网页端 agent 已经通过扩展拥有原生脑图工具，不需要再装这个 MCP（会重复）。
@@ -185,12 +186,12 @@ pi mcp add comind -- python3 /home/movexbot/CoMind/mcp/comind_mcp.py
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `SMM_API_BASE` | `http://127.0.0.1:8790` | comind 服务地址（优先于 `SMM_PORT`） |
-| `SMM_PORT` | `8790` | 只给端口时的写法 |
+| `SMM_API_BASE` | `http://127.0.0.1:8789` | comind 服务地址（优先于 `SMM_PORT`） |
+| `SMM_PORT` | `8789` | 只给端口时的写法 |
 | `COMIND_MCP_TIMEOUT` | `120` | 单次请求超时（秒），大图可能较慢 |
 | `COMIND_MCP_TOKEN` | 空 | HTTP 传输的 Bearer token（等价于 `--token`） |
 
-其他命令行参数：`--transport stdio|http`、`--host`、`--port`（默认 8799）、`--version`、`--help`。
+其他命令行参数：`--transport stdio|http`、`--host`、`--port`（默认 8799）、`--cors-origin`、`--version`、`--help`。
 
 ## 手工验证
 
@@ -210,7 +211,7 @@ comind 服务必须在跑（MCP server 只是转发）：
 
 ```bash
 systemctl --user status comind    # 或 systemctl status comind
-curl -s http://127.0.0.1:8790/api/health
+curl -s http://127.0.0.1:8789/api/health
 ```
 
 ---
@@ -226,7 +227,7 @@ curl -s http://127.0.0.1:8790/api/health
                          │ （结构化 brief）      │ （委派任务 + 回执）
                          ▼                      │
                  ┌──────────────────────────────┴───────────┐
-                 │  本机 Codex CLI（gpt-6.x，更强推理）      │
+                 │  本机 Codex CLI（更强推理）               │
                  └──────────────────────────────────────────┘
 ```
 
@@ -281,9 +282,71 @@ Codex:  search_nodes / get_subtree              # 读
 
 ```bash
 PI_CODING_AGENT_DIR=~/.comind/pi-agent pi mcp add codex \
-  -- python3 /home/movexbot/CoMind/mcp/codex_bridge.py
+  -- python3 <CoMind>/mcp/codex_bridge.py
 PI_CODING_AGENT_DIR=~/.comind/pi-agent pi mcp list   # 应显示 codex: connected, 2 tools
 ```
 
 > 注意 Codex 订阅额度：用尽时 `ask_codex` 会返回明确错误（含 `raw_output`），
 > 不会让助理在雾里猜。也可以 `codex login` 换 API key 模式。
+
+---
+
+# agy（Antigravity）桥接
+
+与 Codex 桥对称：`mcp/agy_bridge.py`，工具 `ask_agy` / `agy_status`。
+
+```bash
+# 注册（写入 ~/.comind/pi-agent/mcp.json，Windows 下为 %LOCALAPPDATA%\CoMind\pi-agent\mcp.json）
+pi mcp add agy -- python3 <CoMind>/mcp/agy_bridge.py
+```
+
+## agy 的三个坑（实测记录）
+
+1. **PATH 里没有 agy**：Linux 默认装在 `~/.local/bin/agy`，Windows 常见在 `%LOCALAPPDATA%\Programs\agy\agy.exe` 或 npm 全局目录。
+   桥接会自动探测这些位置；也可 `AGY_BIN=/path/to/agy` 指定。
+2. **出错时 exit code 仍是 0**：不能只靠返回码判断成败，必须读 `--output-format json` 的
+   `status` / `error` 字段。
+3. **`--print-timeout 60` 会被当子命令**：agy 要带单位（默认 `0s` = 等完成）。
+   桥接直接不传这个参数，超时交给 subprocess 控制。
+
+## 双向现状
+
+```
+CoMind 助理 ──ask_agy──→  agy（能用 agy 自己的 MCP，含 comind）
+            ──ask_codex→  codex
+agy        ──MCP(comind)──→  脑图工具 + ask_agent → 反过来派活给脑图助理
+codex      ──MCP(comind)──→  同上
+```
+
+`agy mcp list` 显示 `comind stdio enabled` 即表示 agy→脑图 链路已打通。
+
+
+---
+
+# 分发与安装（重装 / 升级 / Windows 版）
+
+这些资源已经随仓库与发布包一起分发：
+
+```
+CoMind/
+├─ skills/socratic-tutor/SKILL.md       苏格拉底式教学（Jane Street 版，MIT）
+├─ mcp/_mcp_common.py                   MCP 公共层（JSON-RPC / stdio / 跨平台 CLI 执行）
+├─ mcp/comind_mcp.py                    给外部客户端用（只读 + 委派）
+├─ mcp/codex_bridge.py                  助理 → Codex
+├─ mcp/agy_bridge.py                    助理 → Antigravity
+├─ scripts/install_pi_resources.py      跨平台资源安装器（Linux / Windows 共用）
+└─ scripts/install-pi-resources.sh      Linux 包装脚本
+```
+
+Linux 的 `install.sh` / `update.sh` 与 Windows 的 `windows/install.ps1` 都会自动调用 `install_pi_resources.py`（发布包已包含 `skills/`、`mcp/` 和安装脚本）：
+
+```bash
+python3 scripts/install_pi_resources.py [APP_DIR]
+```
+
+它做两件事：
+1. 把 `skills/*` 原子替换进 `$PI_CODING_AGENT_DIR/skills/`（Linux 默认 `~/.comind/pi-agent`，Windows 默认 `%LOCALAPPDATA%\CoMind\pi-agent`）
+2. 把 `codex` / `agy` 两个桥合并进 `mcp.json`（保留用户改过的 timeout/env，修复失效脚本路径；损坏的 `mcp.json` 会备份为 `mcp.json.bak` 而不是覆盖清空）
+
+> 注意：`comind_mcp.py` **不会**注册给 pi —— pi 侧已有原生脑图工具，再接一遍会出现两套。
+> 它只给 Codex / agy / Claude Desktop 这类外部客户端用。

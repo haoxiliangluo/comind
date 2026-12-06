@@ -6,11 +6,15 @@ tools (get_mindmap, get_mindmap_diff, update_mindmap).
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import copy
+import hashlib
 import json
 import logging
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -153,27 +157,42 @@ def check_runtime() -> dict:
     - ok=False 时 error 含可读原因（node 缺失 / pi 崩溃 stderr / 超时）
     """
     result = {"ok": True, "pi": "", "node": "", "error": ""}
-    pi_bin = PI_LAUNCH[0] if PI_LAUNCH else ""
+    pi_cmd = list(PI_LAUNCH) if PI_LAUNCH else []
+    pi_bin = pi_cmd[0] if pi_cmd else ""
     result["pi"] = pi_bin
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     # node 版本（PATH 里的，pi 实际用它跑）
     node_ver = ""
     try:
-        r = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=5)
+        node_kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 5}
+        if win_flags:
+            node_kw["creationflags"] = win_flags
+        r = subprocess.run(["node", "--version"], **node_kw)
         node_ver = (r.stdout or r.stderr or "").strip()
     except Exception:
         node_ver = ""
     result["node"] = node_ver
     # pi --version 冒烟（node <20.10 时 import attributes 直接 SyntaxError，这里能抓到）
-    if not pi_bin:
+    if not pi_cmd:
         result["ok"] = False
         result["error"] = "未找到 pi 二进制（PI_LAUNCH 为空）"
         return result
     try:
-        r = subprocess.run(
-            [pi_bin, "--version"],
-            capture_output=True, text=True, timeout=10,
-            env={**os.environ, **PROVIDER_KEYS},
-        )
+        full_cmd = pi_cmd + ["--version"]
+        pi_kw = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 10,
+            "env": {**os.environ, **PROVIDER_KEYS},
+        }
+        if os.name == "nt" and PI_NEEDS_SHELL:
+            r = subprocess.run(subprocess.list2cmdline(full_cmd), shell=True, **pi_kw)
+        else:
+            if win_flags:
+                pi_kw["creationflags"] = win_flags
+            r = subprocess.run(full_cmd, **pi_kw)
         out = (r.stdout or "").strip()
         err = (r.stderr or "").strip()
         if r.returncode == 0 and out:
@@ -429,6 +448,13 @@ def _is_loopback_blackhole_proxy(value: str) -> bool:
         return False
 
 
+# API 域名直连白名单：实测 DeepSeek API 直连 0.59s、走本地代理 1.42s，
+# 且代理链路的长连接经常被中间层重置（ECONNRESET / UND_ERR_SOCKET），
+# 表现就是聊天里莫名其妙「超时」，重试 3 次也救不回来。
+# 这些域名都支持国内直连，绕代理既快又稳；其他外网请求（web_fetch 等）仍走代理。
+_DIRECT_HOSTS = ("api.deepseek.com", ".deepseek.com")
+
+
 def _sanitize_pi_proxy_env(env: dict[str, str]) -> None:
     """Avoid passing disabled placeholder proxies to pi's EnvHttpProxyAgent."""
     if _env_flag_enabled(env.get("SMM_PI_USE_SYSTEM_PROXY")):
@@ -441,6 +467,14 @@ def _sanitize_pi_proxy_env(env: dict[str, str]) -> None:
             removed.append(name)
     if removed:
         logger.info("Ignoring disabled proxy env for pi: %s", ", ".join(sorted(set(removed))))
+    # 不论代理开没开，都把 API 域名加进 NO_PROXY（直连）
+    current = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    missing = [h for h in _DIRECT_HOSTS if h not in current]
+    if missing:
+        merged = ",".join([p for p in [current, *missing] if p])
+        env["NO_PROXY"] = merged
+        env["no_proxy"] = merged
+        logger.info("pi NO_PROXY += %s (API 直连)", ", ".join(missing))
 
 
 def _redact_diagnostic(message: str) -> str:
@@ -701,6 +735,74 @@ def usage_from_session_file(path: str) -> dict:
     return {"tokens": tok, "cost": cost}
 
 
+def agent_handle(map_key: str, branch_uid: str) -> str:
+    """给每个节点 AI 助理一个稳定短码（handle），供人引用和工具定位。
+
+    branch_uid 是 UUID，人要念/要打都太重（“找到 ros 图里 xx 字段下的那个分支助理”）。
+    handle 由 (map_key, branch_uid) 哈希得出，同一个分支永远一样，不随顺序/改名变。
+    root 助理固定为 "root"。
+    """
+    if not branch_uid:
+        return "root"
+    digest = hashlib.sha1(f"{map_key}::{branch_uid}".encode("utf-8")).digest()
+    n = int.from_bytes(digest[:8], "big")
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    for _ in range(5):
+        out = alphabet[n % 36] + out
+        n //= 36
+    return out
+
+
+def _put_queue(q, item, *, critical: bool = False) -> None:
+    """Non-blocking enqueue; critical events (agent_end/mindmap_update/EOF) evict oldest if full."""
+    if isinstance(q, _AsyncQueueBridge):
+        q.put_nowait(item, critical=critical)
+        return
+    try:
+        q.put_nowait(item)
+    except Exception:
+        if critical:
+            try:
+                q.get_nowait()
+            except Exception:
+                pass
+            try:
+                q.put_nowait(item)
+            except Exception:
+                pass
+
+
+class _AsyncQueueBridge:
+    """Thread-safe queue adapter for async SSE consumers (avoids pinning worker threads)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, maxsize: int = 2500) -> None:
+        self._loop = loop
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
+
+    def put_nowait(self, item, critical: bool = False) -> None:
+        if self._loop.is_closed():
+            return
+
+        def _push() -> None:
+            if self.queue.full():
+                if not critical:
+                    return
+                try:
+                    self.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                self.queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            self._loop.call_soon_threadsafe(_push)
+        except RuntimeError:
+            pass
+
+
 class ChatSession:
     """Wraps one pi --mode rpc subprocess for a single (map, branch) pair."""
 
@@ -719,7 +821,8 @@ class ChatSession:
         self.on_agent_end: Callable[[], None] | None = None
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
-        self.listeners: list[Queue] = []
+        self._write_lock = threading.Lock()
+        self.listeners: list = []
         # 进行中回合的事件缓冲：页面刷新/SSE 重连时重放，
         # 让前端恢复流式状态和已输出的内容。回合结束清空。
         self._buffer: deque[str] = deque(maxlen=2000)
@@ -737,6 +840,7 @@ class ChatSession:
         self._detached = False  # detach 后为 True：events 不再回写 mapping
         self._abort_gen = 0  # incremented on each abort; _force_kill only acts if unchanged
         self._shell_launch = False  # Windows 下经 cmd.exe 启动时 True（kill 需杀进程树）
+        self._prompt_file: Path | None = None
 
     def spawn(self) -> None:
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -751,7 +855,7 @@ class ChatSession:
         # 本实例（8790），两个进程各有一份 _map_state：用户在画布上的编辑只会进
         # 8790 的内存，AI 却从 8789 的内存读 → 永远看不到用户新增/修改的节点
         # （磁盘文件是唯一共享真相，而写入路径按磁盘走，所以只有「AI 改 → 用户能看到」）。
-        env["SMM_API_BASE"] = f"http://localhost:{os.environ.get('SMM_PORT', '8790')}"
+        env["SMM_API_BASE"] = f"http://127.0.0.1:{os.environ.get('SMM_PORT') or '8789'}"
         env["MAP_KEY"] = self.map_key
         env["BRANCH_UID"] = self.branch_uid
         env.setdefault("PI_CODING_AGENT_DIR", str(_DATA_DIR / "pi-agent"))
@@ -810,8 +914,8 @@ class ChatSession:
         tools = ("read,grep,find,ls,write,edit,bash,codemode,"
                  "get_mindmap,get_mindmap_diff,get_subtree,get_background,"
                  "get_node_image,update_mindmap,replace_mindmap,web_fetch,"
-                 # 横向编排：看图上的助理 + 委派给它们（后端做环检测/限深/超时传播）
-                 "list_agents,ask_agent,"
+                 # 跨图与横向编排：看可用图、看助理/读历史 + 委派给它们（后端做环检测/限深/超时传播）
+                 "list_maps,list_agents,get_agent_history,ask_agent,"
                  # 协作台：建议/实现挂在具体问题节点下，总览算出来不存节点
                  "open_collab,append_collab,collab_overview")
 
@@ -829,13 +933,12 @@ class ChatSession:
             "--tools", tools,
         ]
         if system_prompt:
-            # Windows 上 pi 是 .cmd，必须经 cmd.exe 启动，而 cmd.exe 的命令行
-            # 上限是 8191 字符；整段 prompt（约 9k）拼进去会直接报
-            # "The command line is too long."，pi 一起就死 → session not alive。
-            # pi 的 --append-system-prompt 支持传文件，落盘后只传路径即可。
+            # Windows 上 cmd.exe 命令行上限 8191 字符（且会解释 | < > & 换行）；
+            # Linux 上也能避免超长 prompt 暴露在 ps 命令行。pi --append-system-prompt 支持传文件路径。
             try:
                 prompt_path = Path(self.session_file).with_suffix(".prompt.md")
                 prompt_path.write_text(system_prompt, encoding="utf-8")
+                self._prompt_file = prompt_path
                 cmd += ["--append-system-prompt", str(prompt_path)]
             except OSError:
                 cmd += ["--append-system-prompt", system_prompt]
@@ -854,10 +957,13 @@ class ChatSession:
         if self._shell_launch:
             self.proc = subprocess.Popen(subprocess.list2cmdline(cmd), shell=True, **popen_kwargs)
         else:
+            popen_kwargs = dict(popen_kwargs)
             if os.name == "nt":
-                popen_kwargs = dict(popen_kwargs)
                 # 打包版 --noconsole 下避免弹出黑色控制台窗口
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                # 独立进程组：kill() 时连同 bash 子进程一起清理，防孤儿占住管道
+                popen_kwargs["start_new_session"] = True
             self.proc = subprocess.Popen(cmd, **popen_kwargs)
         self._alive = True
         self._reader_thread = threading.Thread(
@@ -870,73 +976,84 @@ class ChatSession:
         self._stderr_thread.start()
 
     def _read_stdout(self) -> None:
-        assert self.proc and self.proc.stdout
+        proc = self.proc
+        if not proc or not proc.stdout:
+            return
         try:
-            while self._alive and self.proc.poll() is None:
-                line = self.proc.stdout.readline()
+            while self._alive and proc.poll() is None:
+                line = proc.stdout.readline()
                 if not line:
                     break
                 line = line.rstrip("\n").rstrip("\r")
                 if not line:
                     continue
-                # 缓冲进行中回合的事件（agent_end/agent_settled 时清空）
+                ev_type = ""
+                run_agent_end = False
+                detached_done = False
                 try:
                     ev = json.loads(line)
-                    ev_type = ev.get("type")
-                    if ev_type == "agent_start":
-                        self._in_turn = True
-                        self._abort_requested = False
-                        self._abort_gen += 1  # invalidate any pending _force_kill timer
-                        sf = ev.get("sessionFile") or ev.get("session_file")
-                        if sf:
-                            self.session_file = sf
-                    # abort 后吞掉内容事件（thinking/text delta 等），
-                    # 只放行 agent_end/agent_settled 让前端知道回合结束
-                    if self._abort_requested and ev_type not in (
-                        "agent_end", "agent_settled", "agent_start",
-                    ):
-                        continue
-                    self._buffer.append(line)
-                    # Keep session alive while pi is producing output
-                    self.last_active = time.time()
-                    if ev_type in ("agent_end", "agent_settled"):
-                        self._in_turn = False
-                        self._abort_requested = False
-                        self._buffer.clear()
-                        # 本轮回合结束即结算轮次（脑图反向 diff 的数据源）。
-                        # 挂在**pi 进程输出**路径上：只要回合真的结束就落盘，
-                        # 不要求有 SSE 消费者在场。
-                        if ev_type == "agent_end" and self.on_agent_end:
-                            try:
-                                self.on_agent_end()
-                            except Exception as exc:
-                                logger.warning("on_agent_end failed for %s: %s",
-                                               self.map_key, exc)
+                    ev_type = ev.get("type") or ""
+                    with self.lock:
+                        if ev_type == "agent_start":
+                            self._in_turn = True
+                            self._abort_requested = False
+                            self._abort_gen += 1  # invalidate any pending _force_kill timer
+                            sf = ev.get("sessionFile") or ev.get("session_file")
+                            if sf:
+                                self.session_file = sf
+                        # abort 后吞掉内容事件（thinking/text delta 等），
+                        # 只放行 agent_end/agent_settled 让前端知道回合结束
+                        if self._abort_requested and ev_type not in (
+                            "agent_end", "agent_settled", "agent_start",
+                        ):
+                            continue
+                        self._buffer.append(line)
+                        # Keep session alive while pi is producing output
+                        self.last_active = time.time()
+                        if ev_type in ("agent_end", "agent_settled"):
+                            self._in_turn = False
+                            self._abort_requested = False
+                            self._buffer.clear()
+                            run_agent_end = (ev_type == "agent_end" and self.on_agent_end is not None and not self._detached)
+                            detached_done = self._detached
+                    if run_agent_end and self.on_agent_end:
+                        try:
+                            self.on_agent_end()
+                        except Exception as exc:
+                            logger.warning("on_agent_end failed for %s: %s",
+                                           self.map_key, exc)
                 except json.JSONDecodeError:
                     pass
-                # Broadcast to all listeners (drop on full, never remove —
-                # real disconnect cleanup is in events() finally → unsubscribe)
-                for q in list(self.listeners):
-                    try:
-                        q.put_nowait(line)
-                    except Exception:
-                        pass
+                is_crit = ev_type in ("agent_end", "agent_settled")
+                with self.lock:
+                    listeners = list(self.listeners)
+                for q in listeners:
+                    _put_queue(q, line, critical=is_crit)
+                if detached_done:
+                    break
         except Exception as exc:
             logger.warning("reader error for %s: %s", self.map_key, exc)
         finally:
-            self._alive = False
-            # Signal EOF to all listeners
-            for q in self.listeners:
-                try:
-                    q.put_nowait(None)
-                except Exception:
-                    pass
+            with self.lock:
+                self._alive = False
+                self._in_turn = False
+                listeners = list(self.listeners)
+            for q in listeners:
+                _put_queue(q, None, critical=True)
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            if self._detached:
+                self.kill()
 
     def _read_stderr(self) -> None:
-        assert self.proc and self.proc.stderr
+        proc = self.proc
+        if not proc or not proc.stderr:
+            return
         try:
-            while self._alive and self.proc.poll() is None:
-                line = self.proc.stderr.readline()
+            while self._alive and proc.poll() is None:
+                line = proc.stderr.readline()
                 if not line:
                     break
                 clean = _redact_diagnostic(line.rstrip("\n").rstrip("\r"))
@@ -947,67 +1064,104 @@ class ChatSession:
                     {"type": "runtime_error", "source": "pi", "message": clean},
                     ensure_ascii=False,
                 )
-                for q in list(self.listeners):
-                    try:
-                        q.put_nowait(ev)
-                    except Exception:
-                        pass
+                with self.lock:
+                    listeners = list(self.listeners)
+                for q in listeners:
+                    _put_queue(q, ev)
         except Exception as exc:
             logger.warning("stderr reader error for %s: %s", self.map_key, exc)
-
-    def send(self, cmd: dict) -> None:
-        if not self.proc or not self._alive:
-            raise RuntimeError("session not alive")
-        assert self.proc.stdin
-        self.proc.stdin.write(json.dumps(cmd) + "\n")
-        self.proc.stdin.flush()
-        self.last_active = time.time()
-
-    def subscribe(self, replay: bool = False) -> Queue:
-        q: Queue = Queue(maxsize=2500)
-        if replay:
-            # 先把缓冲的进行中回合事件塞进去，再接实时流
-            for line in self._buffer:
-                try:
-                    q.put_nowait(line)
-                except Exception:
-                    break
-            # 重放最近一次 AI 改图广播（重连窗口期的 mindmap_update 兜底，
-            # 否则前端画布停在旧状态直到手动刷新才看到 AI 改动）
-            if self.last_map_event:
-                try:
-                    q.put_nowait(self.last_map_event)
-                except Exception:
-                    pass
-        self.listeners.append(q)
-        return q
-
-    def unsubscribe(self, q: Queue) -> None:
-        try:
-            self.listeners.remove(q)
-        except ValueError:
-            pass
-
-    def kill(self) -> None:
-        self._alive = False
-        if self.proc:
+        finally:
             try:
-                if self._shell_launch and self.proc.pid:
-                    # cmd.exe 外壳被杀后 node 子进程可能残留，杀整个进程树
-                    subprocess.Popen(
-                        ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                else:
-                    self.proc.kill()
+                proc.stderr.close()
             except Exception:
                 pass
+
+    def send(self, cmd: dict) -> None:
+        with self._write_lock:
+            proc = self.proc
+            if not proc or not self._alive or not proc.stdin:
+                raise RuntimeError("session not alive")
+            proc.stdin.write(json.dumps(cmd) + "\n")
+            proc.stdin.flush()
+            self.last_active = time.time()
+
+    def subscribe(self, replay: bool = False, q=None):
+        if q is None:
+            q = Queue(maxsize=2500)
+        with self.lock:
+            if replay:
+                # 先把缓冲的进行中回合事件塞进去，再接实时流
+                for line in self._buffer:
+                    _put_queue(q, line)
+                # 重放最近一次 AI 改图广播（重连窗口期的 mindmap_update 兜底，
+                # 否则前端画布停在旧状态直到手动刷新才看到 AI 改动）
+                if self.last_map_event:
+                    _put_queue(q, self.last_map_event, critical=True)
+            self.listeners.append(q)
+        return q
+
+    def unsubscribe(self, q) -> None:
+        with self.lock:
+            try:
+                self.listeners.remove(q)
+            except ValueError:
+                pass
+
+    def kill(self) -> None:
+        with self.lock:
+            self._alive = False
+            self._in_turn = False
+            proc = self.proc
             self.proc = None
+            prompt_file = self._prompt_file
+            self._prompt_file = None
+        if prompt_file is not None:
+            try:
+                prompt_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if proc:
+            try:
+                if os.name == "nt":
+                    if proc.pid:
+                        subprocess.run(
+                            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    else:
+                        proc.kill()
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=0.4)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
     @property
     def alive(self) -> bool:
-        return self._alive and self.proc is not None and self.proc.poll() is None
+        proc = self.proc
+        return self._alive and proc is not None and proc.poll() is None
 
 
 class ChatSessionManager:
@@ -1045,12 +1199,14 @@ class ChatSessionManager:
         # session 列表元数据缓存：path → (mtime, size, meta)。文件未变则复用，
         # 避免每次打开历史列表全量读 jsonl/turns（session 多时是卡顿主因）。
         self._session_meta_cache: dict[str, tuple[float, int, dict]] = {}
+        self._stop_event = threading.Event()
         # Start reaper
         t = threading.Thread(target=self._reap_loop, daemon=True, name="pi-reaper")
         t.start()
 
     def shutdown(self) -> None:
         """后端退出时调用：终止所有 pi 子进程，避免孤儿 node 残留。"""
+        self._stop_event.set()
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
@@ -1139,12 +1295,8 @@ class ChatSessionManager:
                 self._save_mapping()
             return sess
 
-    def prompt(self, map_key: str, message: str, context: dict | None = None, lang: str | None = None,
-               branch_uid: str = "", quote: dict | None = None) -> None:
-        skey = session_key(map_key, branch_uid)
-        if lang:
-            self._lang_pref[skey] = lang
-        sess = self.get_or_spawn(map_key, branch_uid)
+    def _send_prompt_to_sess(self, sess: ChatSession, map_key: str, branch_uid: str,
+                             message: str, context: dict | None = None, quote: dict | None = None) -> None:
         parts = []
         # 微信式引用：用户引用了某条历史消息再追问。放在最前面（协议块必须在
         # 首行，_split_quote/_parse_user_msg 才能剥离），且不用多行——引文里
@@ -1182,40 +1334,50 @@ class ChatSessionManager:
                     parts.append(line)
         parts.append(message)
         full_msg = "\n".join(parts)
-        self.record_turn_start(map_key, branch_uid, message)
+        self.record_turn_start(map_key, branch_uid, message, sess=sess)
         sess.send({"type": "prompt", "message": full_msg})
+
+    def prompt(self, map_key: str, message: str, context: dict | None = None, lang: str | None = None,
+               branch_uid: str = "", quote: dict | None = None) -> None:
+        skey = session_key(map_key, branch_uid)
+        if lang:
+            self._lang_pref[skey] = lang
+        sess = self.get_or_spawn(map_key, branch_uid)
+        self._send_prompt_to_sess(sess, map_key, branch_uid, message, context=context, quote=quote)
 
     def abort(self, map_key: str, branch_uid: str = "") -> bool:
         skey = session_key(map_key, branch_uid)
-        sess = self._sessions.get(self._mapping.get(skey, "")) if self._mapping.get(skey) else None
+        with self._lock:
+            sess = self._sessions.get(self._mapping.get(skey, "")) if self._mapping.get(skey) else None
         if sess and sess.alive:
-            # 立即标记 abort —— _read_stdout 会吞掉后续内容事件，前端不再收到残留流
-            sess._abort_requested = True
-            sess._abort_gen += 1
-            gen = sess._abort_gen  # capture for closure
-            sess._buffer.clear()
+            with sess.lock:
+                if not sess._in_turn:
+                    return False
+                # 立即标记 abort —— _read_stdout 会吞掉后续内容事件，前端不再收到残留流
+                sess._abort_requested = True
+                sess._abort_gen += 1
+                gen = sess._abort_gen  # capture for closure
+                sess._buffer.clear()
             sess.send({"type": "abort"})
             # 秒停：pi 正常响应 abort 很快；短窗口（1.5s）后仍未结束则强制
             # 广播 agent_end + kill，保证前端不再收到残留流内容
             def _force_kill():
                 time.sleep(1.5)
-                # Only act if THIS abort is still the active one.
-                # If a new prompt arrived (agent_start resets _abort_requested)
-                # or another abort was issued, gen will have changed — bail out.
-                if sess._abort_gen != gen:
-                    return
-                if sess.alive and (sess._in_turn or sess._abort_requested):
+                with sess.lock:
+                    if sess._abort_gen != gen:
+                        return
+                    should_kill = sess.alive and (sess._in_turn or sess._abort_requested)
+                    if should_kill:
+                        sess._in_turn = False
+                        sess._abort_requested = False
+                        sess._buffer.clear()
+                    listeners = list(sess.listeners) if should_kill else []
+                if should_kill:
                     logger.warning("abort timeout for %s, force-killing pi", map_key)
-                    sess._in_turn = False
-                    sess._abort_requested = False
                     # Synthesize agent_end so listeners/SSE get notified
                     end_ev = json.dumps({"type": "agent_end", "forced": True})
-                    sess._buffer.clear()
-                    for q in list(sess.listeners):
-                        try:
-                            q.put_nowait(end_ev)
-                        except Exception:
-                            pass
+                    for q in listeners:
+                        _put_queue(q, end_ev, critical=True)
                     # 强杀也要结算本轮：否则 _turn_before/_turn_ops 残留，
                     # 被下一轮 pop 走 → 下一轮的 diff 记到上一轮头上
                     try:
@@ -1286,13 +1448,46 @@ class ChatSessionManager:
                     # 已 detach 的 session 不能回写 mapping，否则会覆盖新 session 的条目
                     if ev_type in ("agent_start", "agent_end") and sess.session_file and not sess._detached:
                         skey = session_key(map_key, branch_uid)
-                        if self._mapping.get(skey) != sess.session_file:
-                            self._mapping[skey] = sess.session_file
-                            self._save_mapping()
+                        with self._lock:
+                            if self._mapping.get(skey) != sess.session_file:
+                                self._mapping[skey] = sess.session_file
+                                self._save_mapping()
                 except json.JSONDecodeError:
                     yield f"event: raw\ndata: {line}\n\n"
         finally:
             sess.unsubscribe(q)
+
+    async def async_events(self, map_key: str, branch_uid: str = "", request=None):
+        """Async SSE event stream (does not occupy Starlette's worker threadpool)."""
+        loop = asyncio.get_running_loop()
+        sess = await asyncio.to_thread(self.get_or_spawn, map_key, branch_uid)
+        bridge = _AsyncQueueBridge(loop)
+        sess.subscribe(replay=True, q=bridge)
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(bridge.queue.get(), timeout=10.0)
+                except asyncio.TimeoutError:
+                    if request is not None and await request.is_disconnected():
+                        break
+                    yield "event: ping\ndata: {}\n\n"
+                    continue
+                if line is None:
+                    break
+                try:
+                    ev = json.loads(line)
+                    ev_type = ev.get("type", "unknown")
+                    yield f"event: {ev_type}\ndata: {line}\n\n"
+                    if ev_type in ("agent_start", "agent_end") and sess.session_file and not sess._detached:
+                        skey = session_key(map_key, branch_uid)
+                        with self._lock:
+                            if self._mapping.get(skey) != sess.session_file:
+                                self._mapping[skey] = sess.session_file
+                                self._save_mapping()
+                except json.JSONDecodeError:
+                    yield f"event: raw\ndata: {line}\n\n"
+        finally:
+            sess.unsubscribe(bridge)
 
     def get_history(self, map_key: str, branch_uid: str = "") -> list[dict]:
         sf = self._mapping.get(session_key(map_key, branch_uid))
@@ -1569,6 +1764,7 @@ class ChatSessionManager:
         root_sess = self._sessions.get(root_sf) if root_sf else None
         agents[""] = {
             "branch_uid": "",
+            "handle": "root",
             "deleted": False,
             "label": "",
             "display_label": "",
@@ -1585,6 +1781,7 @@ class ChatSessionManager:
             full = _branch_label(map_key, b, self._map_state.get(map_key), self._lang_pref.get(skey, "zh"))
             agents[b] = {
                 "branch_uid": b,
+                "handle": agent_handle(map_key, b),
                 "deleted": _branch_deleted(map_key, b, self._map_state.get(map_key)),
                 "label": full,
                 "display_label": _display_label(full),
@@ -1593,6 +1790,70 @@ class ChatSessionManager:
                 "streaming": sess is not None and sess._in_turn,
             }
         return sorted(agents.values(), key=lambda a: (a["branch_uid"] != "", a["label"]))
+
+    def resolve_agent(self, map_key: str, handle: str = "", branch_uid: str = "") -> dict:
+        """把短码（或 branch_uid）解回一个 agent（含节点路径与聊天记录摘要）。
+
+    用途：人说“@ns0e0 那个助理”、外部 AI 传 handle 时，能一键定位到具体分支。
+        """
+        want = (handle or "").strip().lstrip("@")
+        target = (branch_uid or "").strip()
+        if not target and want:
+            if want == "root":
+                target = ""
+            else:
+                for ag in self.list_agents(map_key):
+                    if ag.get("handle") == want:
+                        target = ag.get("branch_uid") or ""
+                        break
+                else:
+                    return {"error": f"找不到 handle @{want}（先用 list_agents 看当前有哪些助理）"}
+        for ag in self.list_agents(map_key):
+            if (ag.get("branch_uid") or "") == target:
+                out = dict(ag)
+                out["map_key"] = map_key
+                if target:
+                    root = disk_root(map_key)
+                    path = _find_path(root, target) if isinstance(root, dict) else None
+                    out["node_path"] = " > ".join(path or [])
+                else:
+                    out["node_path"] = "(整张图)"
+                return out
+        return {"error": f"该图中没有 branch_uid={target or '(root)'} 的助理"}
+
+    def agent_history(self, map_key: str, handle: str = "", branch_uid: str = "",
+                       limit: int = 30) -> dict:
+        """读某个助理（按 handle/branch_uid）的聊天记录，供快速“看它聊了什么”。"""
+        agent = self.resolve_agent(map_key, handle, branch_uid)
+        if "error" in agent:
+            return agent
+        sf = agent.get("session_file") or ""
+        if not sf or not Path(sf).is_file():
+            return {**agent, "messages": [], "note": "该助理还没有聊天记录"}
+        msgs = []
+        try:
+            for line in Path(sf).read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                m = ev.get("message")
+                if not isinstance(m, dict):
+                    continue
+                c = m.get("content")
+                if isinstance(c, str):
+                    text = c
+                elif isinstance(c, list):
+                    text = "".join(x.get("text", "") for x in c if isinstance(x, dict))
+                else:
+                    text = ""
+                if not text.strip():
+                    continue
+                msgs.append({"role": m.get("role") or ev.get("type") or "?", "text": text.strip()})
+        except OSError as exc:
+            return {"error": f"读会话文件失败：{exc}"}
+        total = len(msgs)
+        return {**agent, "total_messages": total, "messages": msgs[-max(1, min(int(limit or 30), 200)):]}
 
     def switch_session(self, map_key: str, session_file: str, branch_uid: str = "") -> bool:
         """Switch to a different session file for a (map, branch).
@@ -1718,6 +1979,10 @@ class ChatSessionManager:
         if not message or not message.strip():
             return {"error": "message 不能为空"}
 
+        if caller_skey and caller_skey == skey:
+            return {"error": "检测到循环委派：目标助理不能委派给自己", "code": "cycle_detected",
+                    "stack": [caller_skey]}
+
         # ── 调用链防护 ──
         parent_ctx = call_ctx or None
         if parent_ctx:
@@ -1728,7 +1993,10 @@ class ChatSessionManager:
             if int(parent_ctx.get("depth") or 0) >= MAX_CALL_DEPTH:
                 return {"error": "委派层数超限（最多 %d 层），请自行汇总" % MAX_CALL_DEPTH,
                         "code": "depth_exceeded"}
-            if int(parent_ctx.get("hops") or 0) >= MAX_CALL_HOPS:
+            tid = parent_ctx.get("trace_id")
+            with _TRACE_LOCK:
+                cur_hops = max(int(parent_ctx.get("hops") or 0), _TRACE_HOPS.get(tid, 0) if tid else 0)
+            if cur_hops >= MAX_CALL_HOPS:
                 return {"error": "单链委派次数超限（最多 %d 次），请自行汇总" % MAX_CALL_HOPS,
                         "code": "hops_exceeded"}
             remain = float(parent_ctx.get("deadline_ts") or 0) - time.time() - 5.0
@@ -1736,26 +2004,33 @@ class ChatSessionManager:
                 return {"error": "上游剩余时间不足（< %d 秒），请自行汇总" % int(MIN_CHILD_TIMEOUT),
                         "code": "deadline_exceeded", "remain_sec": round(remain, 1)}
             timeout = min(float(timeout or 300), remain)
-        if parent_ctx:
-            ctx = child_call_ctx(parent_ctx, skey, timeout)
-        else:
-            ctx = new_call_ctx(timeout)
-            # 发起方是网页端会话时（不在 run_task 里，_call_ctxs 没有它），
-            # 必须把它自己放进初始 stack——否则 B 反调 A 时环检测放行，
-            # 接着撞 A 的 _in_turn → busy → 重试 → 两个进程互等超时。
-            seed = [caller_skey] if caller_skey and caller_skey != skey else []
-            ctx["stack"] = seed + [skey]
 
         lock = self._task_locks.setdefault(skey, threading.Lock())
         if not lock.acquire(blocking=False):
             return {"error": "该助理正在处理另一个外部任务，稍后再试", "busy": True,
                     "retryable": True}
         prev_ctx = self._call_ctxs.get(skey)
+        ctx = None
         try:
             sess = self.get_or_spawn(map_key, branch_uid)
             if getattr(sess, "_in_turn", False):
                 return {"error": "该助理正在回复中（网页端或其他任务），稍后再试", "busy": True,
                         "retryable": True}
+            if parent_ctx:
+                tid = parent_ctx.get("trace_id")
+                with _TRACE_LOCK:
+                    cur_hops = max(int(parent_ctx.get("hops") or 0), _TRACE_HOPS.get(tid, 0) if tid else 0)
+                if cur_hops >= MAX_CALL_HOPS:
+                    return {"error": "单链委派次数超限（最多 %d 次），请自行汇总" % MAX_CALL_HOPS,
+                            "code": "hops_exceeded"}
+                ctx = child_call_ctx(parent_ctx, skey, timeout)
+            else:
+                ctx = new_call_ctx(timeout)
+                # 发起方是网页端会话时（不在 run_task 里，_call_ctxs 没有它），
+                # 必须把它自己放进初始 stack——否则 B 反调 A 时环检测放行，
+                # 接着撞 A 的 _in_turn → busy → 重试 → 两个进程互等超时。
+                seed = [caller_skey] if caller_skey and caller_skey != skey else []
+                ctx["stack"] = seed + [skey]
             q = sess.subscribe()
             # 登记调用链：本助理这一轮内再委派时，后端据此续接 stack
             self._call_ctxs[skey] = ctx
@@ -1766,7 +2041,9 @@ class ChatSessionManager:
             timed_out = False
             seen_start = False
             try:
-                self.prompt(map_key, message, None, lang=lang, branch_uid=branch_uid)
+                if lang:
+                    self._lang_pref[skey] = lang
+                self._send_prompt_to_sess(sess, map_key, branch_uid, message)
                 deadline = min(started + max(10.0, float(timeout or 300)), ctx["deadline_ts"])
                 while True:
                     remain = deadline - time.time()
@@ -1857,13 +2134,14 @@ class ChatSessionManager:
             }
         finally:
             # 清理调用链登记（恢复上一层，嵌套委派不互相污染）
-            if prev_ctx is None:
-                self._call_ctxs.pop(skey, None)
-            else:
-                self._call_ctxs[skey] = prev_ctx
-            # 根链结束 → 清 trace 计数，防 _TRACE_HOPS 常驻
-            if not prev_ctx and int(ctx.get("depth") or 0) == 0:
-                forget_trace(ctx.get("trace_id"))
+            if ctx is not None:
+                if prev_ctx is None:
+                    self._call_ctxs.pop(skey, None)
+                else:
+                    self._call_ctxs[skey] = prev_ctx
+                # 根链结束 → 清 trace 计数，防 _TRACE_HOPS 常驻
+                if not prev_ctx and int(ctx.get("depth") or 0) == 0:
+                    forget_trace(ctx.get("trace_id"))
             lock.release()
 
     def get_map_stats(self, map_key: str) -> dict:
@@ -1972,29 +2250,94 @@ class ChatSessionManager:
             return len(to_kill)
 
     def _reap_loop(self) -> None:
-        while True:
-            time.sleep(60)
-            now = time.time()
-            with self._lock:
-                to_kill = [
-                    k for k, s in self._sessions.items()
-                    if not s._in_turn and (now - s.last_active > IDLE_TIMEOUT or not s.alive)
-                ]
-                for k in to_kill:
-                    sess = self._sessions.pop(k)
-                    sess.kill()
-                    logger.info("reaped idle session %s", k)
+        while not self._stop_event.wait(60):
+            try:
+                now = time.time()
+                to_kill = []
+                with self._lock:
+                    for k, s in list(self._sessions.items()):
+                        if not s._in_turn and (s._detached or now - s.last_active > IDLE_TIMEOUT or not s.alive):
+                            to_kill.append(self._sessions.pop(k))
+                for sess in to_kill:
+                    try:
+                        sess.kill()
+                        logger.info("reaped idle session %s", sess.map_key)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.warning("reap loop error: %s", exc)
+
+    def on_map_deleted(self, map_key: str) -> None:
+        """Clean up in-memory state and active sessions when a map is deleted."""
+        prefix = f"{map_key}::"
+        to_kill = []
+        with self._lock:
+            for k in [k for k, s in self._sessions.items() if s.map_key == map_key]:
+                to_kill.append(self._sessions.pop(k))
+            for k in [k for k in self._mapping if k == map_key or k.startswith(prefix)]:
+                self._mapping.pop(k, None)
+            for d in (self._turn_before, self._turn_ops, self._call_ctxs, self._lang_pref,
+                      self._model_pref, self._panel_state, self._map_snapshot):
+                for k in [k for k in d if k == map_key or k.startswith(prefix)]:
+                    d.pop(k, None)
+            self._map_state.pop(map_key, None)
+            self._map_ver.pop(map_key, None)
+            self._human_editing.pop(map_key, None)
+            self._save_mapping()
+        for sess in to_kill:
+            try:
+                sess.kill()
+            except Exception:
+                pass
+
+    def on_map_renamed(self, old_key: str, new_key: str) -> None:
+        """Migrate in-memory state and mapping keys when a map is renamed."""
+        if old_key == new_key:
+            return
+        old_prefix = f"{old_key}::"
+        new_prefix = f"{new_key}::"
+        to_kill = []
+        with self._lock:
+            for k in [k for k, s in self._sessions.items() if s.map_key == old_key]:
+                to_kill.append(self._sessions.pop(k))
+            for k in [k for k in self._mapping if k == old_key or k.startswith(old_prefix)]:
+                val = self._mapping.pop(k)
+                nk = new_key if k == old_key else new_prefix + k[len(old_prefix):]
+                self._mapping[nk] = val
+            for d in (self._model_pref, self._panel_state, self._lang_pref):
+                for k in [k for k in d if k == old_key or k.startswith(old_prefix)]:
+                    val = d.pop(k)
+                    nk = new_key if k == old_key else new_prefix + k[len(old_prefix):]
+                    d[nk] = val
+            if old_key in self._map_ver:
+                self._map_ver[new_key] = self._map_ver.pop(old_key)
+            if old_key in self._map_state:
+                self._map_state[new_key] = self._map_state.pop(old_key)
+            self._human_editing.pop(old_key, None)
+            for k in [k for k in self._map_snapshot if k == old_key or k.startswith(old_prefix)]:
+                self._map_snapshot.pop(k, None)
+            for d in (self._turn_before, self._turn_ops, self._call_ctxs):
+                for k in [k for k in d if k == old_key or k.startswith(old_prefix)]:
+                    d.pop(k, None)
+            self._save_mapping()
+        for sess in to_kill:
+            try:
+                sess.kill()
+            except Exception:
+                pass
 
     # ─── 轮次回滚（按对话轮次线性回滚：脑图 + pi session 一起回到那一刻）───
 
-    def record_turn_start(self, map_key: str, branch_uid: str, message: str) -> None:
+    def record_turn_start(self, map_key: str, branch_uid: str, message: str,
+                          sess: ChatSession | None = None) -> None:
         """prompt 时记录轮次起点：用户消息 + jsonl 中 user 消息序号 + 初始化 ops 收集器。
 
         diff 不再用快照对比推断——改为 mutation 现场直接记录（_turn_ops），
         天然按 session 隔离，不会混入用户手动编辑或其他分支的改动。
         """
         skey = session_key(map_key, branch_uid)
-        sess = self._sessions.get(self._mapping.get(skey, "")) if self._mapping.get(skey) else None
+        if sess is None:
+            sess = self._sessions.get(self._mapping.get(skey, "")) if self._mapping.get(skey) else None
         if not sess or not sess.session_file:
             return
         self._turn_before[skey] = {
@@ -2076,14 +2419,8 @@ class ChatSessionManager:
             return {"ok": False, "error": "session 不存在"}
         before_state = self._map_state.get(map_key)
         turns = _load_turns(session_file)
-        # 1. 直接 kill pi（回滚语义 = 回到那轮之前，正在进行的回复本就该丢弃）
-        if sess and sess.alive:
-            sess.kill()
-        # 注意：先不 pop _sessions——_apply_reverse → _commit_map 要广播
-        # mindmap_update 给本 session 的 SSE 订阅者，pop 早了前端画布收不到
-        # （toast 成功但界面不刷新）。改图广播完成后才移出活跃池。
-        # 2. 截断 jsonl 到目标轮 user 消息之前（保留 header + 之前所有行）
-        lines = Path(session_file).read_text(encoding="utf-8").splitlines()
+        # 1. 先定位目标轮次消息再 kill pi —— 找不到目标轮次时不能误杀活跃会话
+        lines = Path(session_file).read_text(encoding="utf-8", errors="replace").splitlines()
         cut = None
         user_count = 0
         for i, line in enumerate(lines):
@@ -2101,6 +2438,14 @@ class ChatSessionManager:
                     break
         if cut is None:
             return {"ok": False, "error": "找不到目标轮次消息（session 文件已变化）"}
+        # 2. 直接 kill pi（回滚语义 = 回到那轮之前，正在进行的回复本就该丢弃）
+        # 注意：先不 pop _sessions——_apply_reverse → _commit_map 要广播
+        # mindmap_update 给本 session 的 SSE 订阅者，pop 早了前端画布收不到
+        # （toast 成功但界面不刷新）。改图广播完成后才移出活跃池。
+        if sess and sess.alive:
+            sess.kill()
+        self._turn_before.pop(skey, None)
+        self._turn_ops.pop(skey, None)
         target_msg = ""
         target_quoted_list = []
         target_quote = None
@@ -2163,6 +2508,7 @@ class ChatSessionManager:
             # 前端用它直接 setData 刷新画布——SSE 广播在 kill 后靠 EventSource
             # 自动重连不可靠（重连晚于广播，旧 queue 已 unsub），响应带树最稳。
             "tree": new_root if map_restored else None,
+            "ver": self._map_ver.get(map_key, 0),
             # 回滚净变化（相对回滚前），前端用来展示 "+N -M" 动画
             "stats": _map_uid_stats(before_state, self._map_state.get(map_key)),
         }
@@ -2357,6 +2703,36 @@ def _node_summary(node: dict) -> dict:
     return {"uid": data.get("uid", ""), "text": _strip_html(data.get("text", ""))}
 
 
+def _snapshot_project(root: dict | None) -> dict:
+    """提取用于 diff 对比的轻量投影：仅保留 {uid: {text, note, parent}}，跳过 imgMap 等大负载。"""
+    if not isinstance(root, dict):
+        return {"_proj": True, "nodes": {}}
+    idx = _index_by_uid(root)
+    par = _index_with_parent(root)
+    nodes: dict[str, dict[str, str]] = {}
+    for uid, node in idx.items():
+        data = node.get("data", {}) if isinstance(node, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        nodes[uid] = {
+            "text": _strip_html(data.get("text", "")),
+            "note": _strip_html(data.get("note", "")),
+            "parent": par.get(uid, ""),
+        }
+    return {"_proj": True, "nodes": nodes}
+
+
+def _snapshot_nodes(snapshot: dict | None, branch_uid: str = "") -> dict[str, dict[str, str]]:
+    """兼容轻量投影快照与旧版原始树快照，返回 {uid: {text, note, parent}}。"""
+    if isinstance(snapshot, dict) and snapshot.get("_proj") and isinstance(snapshot.get("nodes"), dict):
+        return snapshot["nodes"]
+    old_root = _state_root(snapshot)
+    if branch_uid and isinstance(old_root, dict) and old_root.get("data", {}).get("uid") != branch_uid:
+        old_scope = _extract_branch_root(old_root, branch_uid)
+        old_root = old_scope if old_scope is not None else {"data": {}, "children": []}
+    return _snapshot_project(old_root if isinstance(old_root, dict) else None)["nodes"]
+
+
 def _ensure_map_state(manager: ChatSessionManager, key: str) -> None:
     """_map_state 为空时从磁盘文件加载 mindMapData（服务重启兜底）。
 
@@ -2375,8 +2751,9 @@ def _ensure_map_state(manager: ChatSessionManager, key: str) -> None:
                 manager._map_state[key] = md
                 # 清掉该脑图所有快照（root 键 key + 分支键 key::branch）：
                 # 磁盘兜底加载意味着状态可能整体变化，旧快照会误报 diff
-                for sk in [k for k in manager._map_snapshot if k == key or k.startswith(key + "::")]:
-                    manager._map_snapshot.pop(sk, None)
+                for sk in list(manager._map_snapshot):
+                    if sk == key or sk.startswith(key + "::"):
+                        manager._map_snapshot.pop(sk, None)
         except Exception:
             pass
 
@@ -2601,6 +2978,9 @@ def peek_subtree(map_key: str, uid: str, branch_uid: str = "") -> dict:
     }
 
 
+_READABLE_MAPS_CACHE: dict[str, tuple[int, int, int]] = {}
+
+
 def list_readable_maps() -> list[dict]:
     """列出可读的脑图文件：文件名 + 节点数（只读跨图时用来确认目标）。"""
     out = []
@@ -2612,8 +2992,15 @@ def list_readable_maps() -> list[dict]:
             st = fpath.stat()
         except OSError:
             continue
-        root = disk_root(fpath.name)
-        nodes = len(_index_by_uid(root)) if isinstance(root, dict) else 0
+        cache_key = str(fpath)
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = _READABLE_MAPS_CACHE.get(cache_key)
+        if cached is not None and cached[:2] == sig:
+            nodes = cached[2]
+        else:
+            root = disk_root(fpath.name)
+            nodes = len(_index_by_uid(root)) if isinstance(root, dict) else 0
+            _READABLE_MAPS_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, nodes)
         out.append({
             "map_key": fpath.name,
             "nodes": nodes,
@@ -2637,7 +3024,11 @@ def search_nodes(query: str, map_key: str = "", limit: int = 20) -> dict:
         limit = max(1, min(int(limit or 20), 100))
     except (TypeError, ValueError):
         limit = 20
-    maps = [map_key] if map_key else [m["map_key"] for m in list_readable_maps()]
+    if map_key:
+        maps = [map_key]
+    else:
+        base = Path(PROJECT_CWD)
+        maps = [p.name for p in sorted(base.glob("*.smm.json"))] if base.is_dir() else []
     hits = []
     scanned = 0
     for mk in maps:
@@ -2729,12 +3120,12 @@ def diff_map(manager: ChatSessionManager, key: str, branch_uid: str = "") -> dic
     snapshot = manager._map_snapshot.get(snap_key)
 
     if branch_uid:
-        # 分支 agent：视图 = 分支子树；快照也按分支子树存
+        # 分支 agent：视图 = 分支子树；快照也按分支子树投影存
         scope = _extract_branch_root(full_root, branch_uid) if isinstance(full_root, dict) else None
         if scope is None:
             return {"error": "你的分支不存在或已被删除（根节点 uid 不在脑图中）"}
         if snapshot is None:
-            manager._map_snapshot[snap_key] = {"root": json.loads(json.dumps(scope))}
+            manager._map_snapshot[snap_key] = _snapshot_project(scope)
             return {
                 "full": True,
                 "scope": "branch",
@@ -2744,58 +3135,47 @@ def diff_map(manager: ChatSessionManager, key: str, branch_uid: str = "") -> dic
                 "hint": "首轮返回你分支的骨架（仅你的分支内容）。需要分支内某节点完整内容时调 get_subtree(uid)。",
             }
         root = scope
-        old_root = _state_root(snapshot)
-        # 快照可能是旧格式全图（branch 收紧前/服务升级瞬间）——按分支裁剪
-        if isinstance(old_root, dict) and old_root.get("data", {}).get("uid") != branch_uid:
-            old_scope = _extract_branch_root(old_root, branch_uid)
-            old_root = old_scope if old_scope is not None else {"data": {}, "children": []}
     else:
         root = full_root
         if snapshot is None:
-            manager._map_snapshot[snap_key] = json.loads(json.dumps(current))
+            manager._map_snapshot[snap_key] = _snapshot_project(root if isinstance(root, dict) else None)
             return {
                 "full": True,
                 "tree": slim_tree(root, text_limit=60, note_limit=-1, show_child_count=True) if isinstance(root, dict) else "",
                 "node_count": len(_index_by_uid(root)) if isinstance(root, dict) else 0,
                 "hint": "首轮返回骨架（文本截断 60 字符、备注只显示标记）。需要某分支完整内容时调 get_subtree(uid)。",
             }
-        old_root = _state_root(snapshot)
 
-    cur_idx = _index_by_uid(root) if isinstance(root, dict) else {}
-    old_idx = _index_by_uid(old_root) if isinstance(old_root, dict) else {}
-    cur_par = _index_with_parent(root) if isinstance(root, dict) else {}
-    old_par = _index_with_parent(old_root) if isinstance(old_root, dict) else {}
+    cur_nodes = _snapshot_project(root if isinstance(root, dict) else None)["nodes"]
+    old_nodes = _snapshot_nodes(snapshot, branch_uid)
     added, removed, changed = [], [], []
-    for uid, node in cur_idx.items():
-        if uid not in old_idx:
-            added.append(_node_summary(node))
-        else:
-            old_data = old_idx[uid].get("data", {})
-            new_data = node.get("data", {})
-            old_text = _strip_html(old_data.get("text", ""))
-            new_text = _strip_html(new_data.get("text", ""))
-            old_note = _strip_html(old_data.get("note", ""))
-            new_note = _strip_html(new_data.get("note", ""))
-            moved = old_par.get(uid, "") != cur_par.get(uid, "")
-            if old_text != new_text or old_note != new_note or moved:
-                entry: dict = {"uid": uid, "old_text": old_text, "new_text": new_text}
-                if old_note != new_note:
-                    entry["old_note"] = old_note
-                    entry["new_note"] = new_note
-                if moved:
-                    entry["moved"] = True
-                    entry["old_parent"] = old_par.get(uid, "")
-                    entry["new_parent"] = cur_par.get(uid, "")
-                changed.append(entry)
-    for uid, node in old_idx.items():
-        if uid not in cur_idx:
-            removed.append(_node_summary(node))
-    # Snapshot moves forward with every diff — per (map, branch)。
-    # 分支模式下 root == 分支子树，快照存分支子树视图（和首轮一致）；root 存全图
-    if branch_uid:
-        manager._map_snapshot[snap_key] = {"root": json.loads(json.dumps(root))}
-    else:
-        manager._map_snapshot[snap_key] = json.loads(json.dumps(current))
+    for uid, cur_info in cur_nodes.items():
+        old_info = old_nodes.get(uid)
+        if old_info is None:
+            added.append({"uid": uid, "text": cur_info["text"]})
+            continue
+        old_text = old_info.get("text", "")
+        new_text = cur_info["text"]
+        old_note = old_info.get("note", "")
+        new_note = cur_info["note"]
+        old_parent = old_info.get("parent", "")
+        new_parent = cur_info["parent"]
+        moved = old_parent != new_parent
+        if old_text != new_text or old_note != new_note or moved:
+            entry: dict = {"uid": uid, "old_text": old_text, "new_text": new_text}
+            if old_note != new_note:
+                entry["old_note"] = old_note
+                entry["new_note"] = new_note
+            if moved:
+                entry["moved"] = True
+                entry["old_parent"] = old_parent
+                entry["new_parent"] = new_parent
+            changed.append(entry)
+    for uid, old_info in old_nodes.items():
+        if uid not in cur_nodes:
+            removed.append({"uid": uid, "text": old_info.get("text", "")})
+    # Snapshot moves forward with every diff — per (map, branch) 使用轻量投影（不含 imgMap 等大负载）
+    manager._map_snapshot[snap_key] = {"_proj": True, "nodes": cur_nodes}
     return {"full": False, "added": added, "removed": removed, "changed": changed}
 
 
@@ -2830,9 +3210,9 @@ def _load_doc_for_write(manager: ChatSessionManager, key: str):
         except Exception as exc:
             logger.warning("read %s failed: %s", key, exc)
     if not file_md:
-        # 磁盘文件不存在/为空时退化为内存状态
+        # 磁盘文件不存在/为空时退化为内存状态（深拷贝，避免提交前修改污染 _map_state）
         current = manager._map_state.get(key) or {}
-        file_md = dict(current) if isinstance(current, dict) else {}
+        file_md = copy.deepcopy(current) if isinstance(current, dict) else {}
 
     # 用磁盘树构建 uid 索引
     disk_root = file_md.get("root", file_md)
@@ -2851,15 +3231,66 @@ def _load_doc_for_write(manager: ChatSessionManager, key: str):
     return doc, file_md, old_by_uid, fpath
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    """原子写盘：先写临时文件再 rename，避免并发写盘时文件被截断损坏。
+def _replace_with_retry(tmp_path: Path, path: Path) -> None:
+    """Atomically replace target path, retrying briefly on Windows sharing violations."""
+    attempts = 3 if os.name == "nt" else 1
+    for idx in range(attempts):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except PermissionError:
+            if idx == attempts - 1:
+                raise
+            time.sleep(0.02 * (idx + 1))
 
-    所有写盘路径（apply_ops/apply_map 的 _commit_map、前端 /api/save）都必须走这里，
-    配合 per-map 写锁（manager._write_locks）防多 session 并发互相覆盖。
-    """
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+
+def _atomic_write(path: Path, text: str) -> None:
+    """原子写盘：写同目录唯一临时文件再 os.replace，避免并发写盘损坏或 Windows 冲突。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+        _replace_with_retry(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """原子写二进制文件（如 .xmind）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(data)
+        _replace_with_retry(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
 
 
 def _collect_uids(root: dict, out: set) -> None:
@@ -2995,12 +3426,11 @@ def _broadcast_map_update(manager: ChatSessionManager, key: str, new_data: dict,
     for sess in list(manager._sessions.values()):
         if sess.map_key == key:
             # 缓存最近一次改图广播：SSE 重连时 subscribe(replay) 重放兜底
-            sess.last_map_event = event
-            for q in list(sess.listeners):
-                try:
-                    q.put_nowait(event)
-                except Exception:
-                    pass
+            with sess.lock:
+                sess.last_map_event = event
+                listeners = list(sess.listeners)
+            for q in listeners:
+                _put_queue(q, event, critical=True)
 
 
 def _ensure_map_ver_cs(manager: ChatSessionManager, key: str) -> int:
@@ -3012,8 +3442,9 @@ def _ensure_map_ver_cs(manager: ChatSessionManager, key: str) -> int:
     disk_ver = 0
     if fpath.is_file():
         try:
-            doc = json.loads(fpath.read_text())
-            disk_ver = doc.get("_comind_ver", 0)
+            doc = json.loads(fpath.read_text(encoding="utf-8"))
+            raw_ver = doc.get("_comind_ver", 0)
+            disk_ver = raw_ver if isinstance(raw_ver, int) and not isinstance(raw_ver, bool) else 0
         except Exception:
             pass
     manager._map_ver[key] = disk_ver
@@ -3032,20 +3463,21 @@ def _commit_map(manager: ChatSessionManager, key: str, doc: dict, new_data: dict
     manager._map_ver[key] = _ensure_map_ver_cs(manager, key) + 1
     writer_key = session_key(key, branch_uid)
     if branch_uid:
-        # 分支写者：diff 快照只前移自己的分支子树（分支收紧 2026-09-03）——
-        # 分支 agent 的快照模型是 {root: 分支子树}，若存全图会让它下次 diff
-        # 把其他分支的并发改动误算进自己分支的变化
+        # 分支写者：diff 快照只前移自己的分支子树投影（分支收紧 2026-09-03）——
+        # 避免把其他分支的并发改动误算进自己分支的 diff，也不拷贝 imgMap 大负载
         wscope = _extract_branch_root(_state_root(new_data), branch_uid) if isinstance(new_data, dict) else None
-        manager._map_snapshot[writer_key] = {"root": json.loads(json.dumps(wscope))} if wscope is not None else json.loads(json.dumps(new_data))
+        manager._map_snapshot[writer_key] = _snapshot_project(
+            wscope if wscope is not None else _state_root(new_data)
+        )
     else:
-        manager._map_snapshot[writer_key] = json.loads(json.dumps(new_data))
+        manager._map_snapshot[writer_key] = _snapshot_project(_state_root(new_data))
     # 落盘（原子写）
     fpath = Path(PROJECT_CWD) / key
     if key.endswith(".smm.json"):
         try:
             if fpath.is_file():
                 backup = fpath.with_suffix(fpath.suffix + ".aibak")
-                backup.write_text(fpath.read_text(encoding="utf-8"), encoding="utf-8")
+                shutil.copyfile(fpath, backup)
             doc["mindMapData"] = new_data
             doc["_comind_ver"] = manager._map_ver[key]
             _atomic_write(fpath, json.dumps(doc, ensure_ascii=False, indent=2))
@@ -3096,31 +3528,6 @@ def apply_map(manager: ChatSessionManager, key: str, tree: dict, branch_uid: str
     return None
 
 
-def _merge_ai_tree(node: dict, old_by_uid: dict) -> dict:
-    """合并 AI 提交的新树：已有节点只接受 text 变更，新节点补默认字段。"""
-    data = node.get("data", {}) if isinstance(node.get("data"), dict) else {}
-    uid = data.get("uid")
-    if uid and uid in old_by_uid:
-        # 已有节点：以文件原值为准，AI 只能改 text
-        merged = dict(old_by_uid[uid].get("data", {}))
-        if "text" in data:
-            merged["text"] = data["text"]
-        data = merged
-    else:
-        data = dict(data)
-        data.setdefault("uid", str(uuid.uuid4()))
-        data.setdefault("richText", True)
-        data.setdefault("expand", True)
-        data.setdefault("isActive", False)
-        t = data.get("text", "")
-        if data.get("richText") and isinstance(t, str) and t and "<" not in t:
-            data["text"] = f"<p>{t}</p>"
-    return {
-        "data": data,
-        "children": [_merge_ai_tree(c, old_by_uid) for c in node.get("children", [])],
-    }
-
-
 _HTML_TAG_HINT = re.compile(
     r"<(p|br|span|div|b|i|u|strong|em|a|img|code|pre|ul|ol|li|table|tr|td|th|font|h[1-6])\b",
     re.I,
@@ -3141,6 +3548,35 @@ def _escape_plain_text(text: str) -> str:
     if "&lt;" in text or "&gt;" in text or "&amp;" in text:
         return text
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _merge_ai_tree(node: dict, old_by_uid: dict) -> dict:
+    """合并 AI 提交的新树：已有节点只接受 text 变更，新节点补默认字段。"""
+    data = node.get("data", {}) if isinstance(node.get("data"), dict) else {}
+    uid = data.get("uid")
+    if uid and uid in old_by_uid:
+        # 已有节点：以文件原值为准，AI 只能改 text
+        merged = dict(old_by_uid[uid].get("data", {}))
+        if "text" in data:
+            t_upd = data["text"]
+            if merged.get("richText") and isinstance(t_upd, str) and t_upd and not _HTML_TAG_HINT.search(t_upd):
+                merged["text"] = f"<p>{_escape_plain_text(t_upd)}</p>"
+            else:
+                merged["text"] = t_upd
+        data = merged
+    else:
+        data = dict(data)
+        data.setdefault("uid", str(uuid.uuid4()))
+        data.setdefault("richText", True)
+        data.setdefault("expand", True)
+        data.setdefault("isActive", False)
+        t = data.get("text", "")
+        if data.get("richText") and isinstance(t, str) and t and not _HTML_TAG_HINT.search(t):
+            data["text"] = f"<p>{_escape_plain_text(t)}</p>"
+    return {
+        "data": data,
+        "children": [_merge_ai_tree(c, old_by_uid) for c in node.get("children", [])],
+    }
 
 
 def _new_node(text: str) -> dict:
@@ -3955,7 +4391,7 @@ def _compute_net_diff(before_root: dict, after_root: dict) -> list[dict]:
                 "after": {"text": new_d.get("text", ""), "note": new_d.get("note", ""),
                           "image": new_d.get("image", "")},
             })
-        elif before_parents.get(uid) != after_parents.get(uid):
+        if before_parents.get(uid) != after_parents.get(uid):
             diffs.append({
                 "uid": uid, "action": "move",
                 "before": {"parent_uid": before_parents.get(uid) or ""},
@@ -3965,87 +4401,124 @@ def _compute_net_diff(before_root: dict, after_root: dict) -> list[dict]:
 
 
 def _build_reverse_ops(later_diffs: list[dict], current_idx: dict, current_parents: dict):
-    """把目标轮之后的 AI 改动转成反向 ops（含冲突预校验）。
+    """把目标轮之后的 AI 改动转成反向 ops（含逆序状态模拟与冲突预校验）。
 
     返回 (ops, skipped)；skipped 是用户已手动改过/删除，无法安全反向的节点。
     """
+    sim_exists: dict[str, bool] = {uid: True for uid in current_idx}
+    sim_text: dict[str, str] = {}
+    sim_img: dict[str, str] = {}
+    sim_parent: dict[str, str] = dict(current_parents)
+    for uid, n in current_idx.items():
+        d = (n or {}).get("data") or {}
+        sim_text[uid] = d.get("text", "")
+        sim_img[uid] = d.get("image") or ""
+
+    def _register_sim_subtree(node: dict, parent_uid: str) -> None:
+        if not isinstance(node, dict):
+            return
+        d = node.get("data") or {}
+        nuid = d.get("uid") or ""
+        if nuid:
+            sim_exists[nuid] = True
+            sim_text[nuid] = d.get("text", "")
+            sim_img[nuid] = d.get("image") or ""
+            sim_parent[nuid] = parent_uid
+        for c in node.get("children") or []:
+            _register_sim_subtree(c, nuid or parent_uid)
+
     ops, skipped = [], []
-    for d in later_diffs:
+    # 逆序遍历：多轮/同节点多次修改时，先校验最新一轮并模拟回退状态，再校验更早一轮
+    for d in reversed(later_diffs):
         uid = d.get("uid", "")
         action = d.get("action")
         if action == "add":
             # 反向 = 删除 AI 新增节点；校验 uid 当前存在（用户可能删了）
-            if uid in current_idx:
-                # 预存祖先链（原始状态，删除后索引会清，祖先覆盖检查依赖它）
+            if sim_exists.get(uid):
                 anc = []
-                cur = current_parents.get(uid)
+                cur = sim_parent.get(uid)
                 guard = 0
                 while cur:
                     anc.append(cur)
-                    cur = current_parents.get(cur) or ""
+                    cur = sim_parent.get(cur) or ""
                     guard += 1
                     if guard > 100000:
                         break
                 ops.append({"action": "delete", "uid": uid, "ancestors": anc})
+                sim_exists[uid] = False
             else:
                 skipped.append({"uid": uid, "why": "节点已不存在"})
         elif action == "delete":
             # 反向 = 恢复被删节点（原 uid 整子树）；校验 uid 不存在 + 父存在
             parent_uid = (d.get("before") or {}).get("parent_uid", "")
-            if uid in current_idx:
+            if sim_exists.get(uid):
                 skipped.append({"uid": uid, "why": "节点已存在（可能是你重建的）"})
-            elif parent_uid and parent_uid not in current_idx:
+            elif parent_uid and not sim_exists.get(parent_uid):
                 skipped.append({"uid": uid, "why": "父节点已不存在"})
             else:
+                node_obj = d["before"]["node"]
                 ops.append({
                     "action": "restore", "uid": uid,
-                    "node": d["before"]["node"], "parent_uid": parent_uid,
+                    "node": node_obj, "parent_uid": parent_uid,
                 })
+                _register_sim_subtree(node_obj, parent_uid)
         elif action == "update_text":
-            node = current_idx.get(uid)
-            after_text = (d.get("after") or {}).get("text", "")
-            cur_data = (node or {}).get("data") or {}
-            if not node:
+            after_obj = d.get("after") or {}
+            after_text = after_obj.get("text", "")
+            if not sim_exists.get(uid):
                 skipped.append({"uid": uid, "why": "节点已不存在"})
-            elif cur_data.get("text", "") != after_text:
+            elif sim_text.get(uid, "") != after_text:
                 skipped.append({"uid": uid, "why": "你已手动修改过该节点"})
-            elif "image" in (d.get("after") or {}) and cur_data.get("image", "") != (d["after"] or {}).get("image", ""):
+            elif "image" in after_obj and sim_img.get(uid, "") != (after_obj.get("image") or ""):
                 skipped.append({"uid": uid, "why": "你已手动修改过该节点的图片"})
             else:
+                before_obj = d.get("before") or {}
                 op = {
                     "action": "update_text", "uid": uid,
-                    "text": d["before"].get("text", ""),
-                    "note": d["before"].get("note", ""),
+                    "text": before_obj.get("text", ""),
+                    "note": before_obj.get("note", ""),
                 }
-                if "image" in d["before"]:
-                    op["image"] = d["before"].get("image", "")
+                if "image" in before_obj:
+                    op["image"] = before_obj.get("image", "")
+                    sim_img[uid] = before_obj.get("image") or ""
+                sim_text[uid] = before_obj.get("text", "")
                 ops.append(op)
         elif action == "set_image":
-            node = current_idx.get(uid)
-            after_img = (d.get("after") or {}).get("image", "")
-            if not node:
+            after_img = (d.get("after") or {}).get("image") or ""
+            if not sim_exists.get(uid):
                 skipped.append({"uid": uid, "why": "节点已不存在"})
-            elif ((node.get("data") or {}).get("image") or "") != after_img:
+            elif sim_img.get(uid, "") != after_img:
                 skipped.append({"uid": uid, "why": "你已手动修改过该节点的图片"})
             else:
+                before_obj = d.get("before") or {}
                 ops.append({
                     "action": "set_image", "uid": uid,
-                    "before": d.get("before") or {},
+                    "before": before_obj,
                 })
+                sim_img[uid] = before_obj.get("image") or ""
         elif action == "move":
-            node = current_idx.get(uid)
             after_parent = (d.get("after") or {}).get("parent_uid", "")
-            if not node:
+            if not sim_exists.get(uid):
                 skipped.append({"uid": uid, "why": "节点已不存在"})
-            elif current_parents.get(uid) != after_parent:
+            elif sim_parent.get(uid) != after_parent:
                 skipped.append({"uid": uid, "why": "你已手动移动过该节点"})
             else:
+                before_parent = (d.get("before") or {}).get("parent_uid", "")
                 ops.append({
                     "action": "move", "uid": uid,
-                    "parent_uid": d["before"].get("parent_uid", ""),
+                    "parent_uid": before_parent,
                 })
-    # 顺序：先恢复被删（父先于子），再删 AI 新增，再文本/移动
-    order = {"restore": 0, "delete": 1, "update_text": 2, "move": 3}
+                sim_parent[uid] = before_parent
+
+    # 本批要删除的新增节点，其自身先前的文本/移动/图片反向操作无需再执行
+    delete_uids = {o["uid"] for o in ops if o.get("action") == "delete"}
+    if delete_uids:
+        ops = [
+            o for o in ops
+            if not (o.get("uid") in delete_uids and o.get("action") in ("update_text", "set_image", "move"))
+        ]
+    # 顺序：先恢复被删（父先于子），再删 AI 新增，再文本/图片/移动（同类保留逆序以回到最早 before）
+    order = {"restore": 0, "delete": 1, "update_text": 2, "set_image": 2, "move": 3}
     ops.sort(key=lambda o: order.get(o.get("action"), 9))
     return ops, skipped
 
@@ -4071,6 +4544,7 @@ def _apply_reverse(manager: ChatSessionManager, key: str, later_diffs: list[dict
         human_locked_uid = ""
         if human_lock and (time.time() - human_lock.get("ts", 0)) < 60:
             human_locked_uid = human_lock.get("uid", "")
+        applied_count = 0
         for op in ops:
             uid = op.get("uid", "")
             if human_locked_uid and uid and uid == human_locked_uid:
@@ -4088,6 +4562,7 @@ def _apply_reverse(manager: ChatSessionManager, key: str, later_diffs: list[dict
                 parent.setdefault("children", []).append(node)
                 _register_subtree(node, old_by_uid)
                 _register_parents(node, op.get("parent_uid", ""), parents)
+                applied_count += 1
             elif op["action"] == "delete":
                 node = old_by_uid.get(uid)
                 if not node:
@@ -4103,6 +4578,7 @@ def _apply_reverse(manager: ChatSessionManager, key: str, later_diffs: list[dict
                                           if (c.get("data") or {}).get("uid") != uid]
                 _unregister_subtree(node, old_by_uid)
                 _unregister_parents(node, parents)
+                applied_count += 1
             elif op["action"] == "update_text":
                 node = old_by_uid.get(uid)
                 if not node:
@@ -4116,12 +4592,14 @@ def _apply_reverse(manager: ChatSessionManager, key: str, later_diffs: list[dict
                     node["data"]["note"] = op.get("note") or ""
                 if "image" in op:
                     _restore_node_image(root, node, {"image": op.get("image") or ""})
+                applied_count += 1
             elif op["action"] == "set_image":
                 node = old_by_uid.get(uid)
                 if not node:
                     skipped.append({"uid": uid, "why": "节点已不存在"})
                     continue
                 _restore_node_image(root, node, op.get("before") or {})
+                applied_count += 1
             elif op["action"] == "move":
                 node = old_by_uid.get(uid)
                 new_parent = old_by_uid.get(op.get("parent_uid", ""))
@@ -4135,7 +4613,8 @@ def _apply_reverse(manager: ChatSessionManager, key: str, later_diffs: list[dict
                                               if (c.get("data") or {}).get("uid") != uid]
                 new_parent.setdefault("children", []).append(node)
                 parents[uid] = op.get("parent_uid", "")
-        if ops:
+                applied_count += 1
+        if applied_count > 0:
             new_data = dict(file_md)
             new_data["root"] = root
             _commit_map(manager, key, doc, new_data, branch_uid)

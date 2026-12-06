@@ -108,7 +108,10 @@ if (Test-Path $PidFile) {
         $OldPid = [int](Get-Content $PidFile -ErrorAction Stop | Select-Object -First 1)
         $OldProc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
         if ($OldProc -and $OldProc.ProcessName -in @('python', 'CoMind')) {
-            Stop-Process -Id $OldPid -Force -ErrorAction Stop
+            & taskkill /PID $OldPid /T /F 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Stop-Process -Id $OldPid -Force -ErrorAction Stop
+            }
             Write-Info "Stopped previous instance $OldPid"
         }
         else {
@@ -121,13 +124,14 @@ if (Test-Path $PidFile) {
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
 
+$env:PYTHONUTF8 = '1'
 $env:SMM_PORT = if ($env:SMM_PORT) { $env:SMM_PORT } else { '8789' }
 $env:SMM_DATA_DIR = $DataRoot
 $env:SMM_MAP_DIR = $MapRoot
 $env:SMM_CHAT_SESSION_DIR = $SessionRoot
 
 Write-Info 'Starting backend...'
-# 把后端输出落盘：否则隐藏窗口启动后一旦起不来，日志里什么都没有（实测踩过）。
+# Redirect stdout/stderr to files so hidden-window startup failures are observable in logs.
 $BackendErrLog = Join-Path $DataRoot 'comind.err.log'
 $Process = Start-Process -FilePath $Python -ArgumentList 'backend.py' -WorkingDirectory $Root -PassThru -WindowStyle Hidden -RedirectStandardOutput $LogFile -RedirectStandardError $BackendErrLog
 
@@ -135,6 +139,9 @@ $Url = "http://127.0.0.1:$($env:SMM_PORT)"
 $Ready = $false
 for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Milliseconds 500
+    if ($Process.HasExited) {
+        break
+    }
     try {
         Invoke-WebRequest -UseBasicParsing -Uri "$Url/api/version" -TimeoutSec 2 | Out-Null
         $Ready = $true
@@ -145,13 +152,14 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 
 if (-not $Ready) {
+    if (-not $Process.HasExited) {
+        & taskkill /PID $Process.Id /T /F 2>$null | Out-Null
+    }
     Write-Warn "Backend did not become ready. Check log: $LogFile and $BackendErrLog"
     exit 1
 }
 
-# 记录真正在监听端口的 PID：venv 的 python.exe 只是转发器，会再拉起真正的
-# 解释器。记转发器 PID 的话，下次启动杀的是转发器，监听进程变孤儿继续占端口，
-# 新实例就绑不上（表现为"起了但没监听"）。
+# Record the real listening PID (venv python.exe is a launcher shim that spawns a child interpreter).
 $ListenerPid = Get-ListeningPid $env:SMM_PORT
 if (-not $ListenerPid) {
     $ListenerPid = $Process.Id
