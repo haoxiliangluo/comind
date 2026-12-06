@@ -38,6 +38,10 @@
 .PARAMETER NoFetch
     Skip the fetch step and merge whatever refs already exist locally.
 
+.PARAMETER VerifyOnly
+    Skip fetch and merge and run pi-resource sync, frontend build, and tests
+    (for example after manually resolving merge conflicts and committing).
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\windows\sync-upstream.ps1
 
@@ -50,7 +54,8 @@ param(
     [string]$UpstreamBranch = 'hao-comind',
     [switch]$SkipBuild,
     [switch]$SkipTests,
-    [switch]$NoFetch
+    [switch]$NoFetch,
+    [switch]$VerifyOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,59 +78,99 @@ if ((& git status --porcelain)) {
     exit 1
 }
 
-if ($NoFetch) {
-    Write-Warn 'skipping fetch (-NoFetch)'
+$touched = @()
+$forceBuildAndPi = $false
+if ($VerifyOnly) {
+    Write-Info 'verify-only mode (-VerifyOnly): skipping fetch and merge'
+    & git rev-parse --verify --quiet 'HEAD^2' | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $touched = @(& git diff --name-only 'HEAD^1' 'HEAD')
+    }
+    else {
+        $forceBuildAndPi = $true
+    }
 }
 else {
-    Write-Info "fetching $Remote ..."
-    & git fetch $Remote $UpstreamBranch
-    if ($LASTEXITCODE -ne 0) { Write-Warn 'fetch failed'; exit 1 }
+    if ($NoFetch) {
+        Write-Warn 'skipping fetch (-NoFetch)'
+    }
+    else {
+        Write-Info "fetching $Remote ..."
+        & git fetch $Remote $UpstreamBranch
+        if ($LASTEXITCODE -ne 0) { Write-Warn 'fetch failed'; exit 1 }
+    }
+
+    $incoming = @(& git log --oneline "HEAD..$Upstream")
+    if ($incoming.Count -eq 0) {
+        Write-Info "already up to date with $Upstream"
+        exit 0
+    }
+
+    Write-Info ("incoming commits: " + $incoming.Count)
+    $incoming | Select-Object -First 15 | ForEach-Object { Write-Host ("  " + $_) }
+    if ($incoming.Count -gt 15) { Write-Host ("  ... and " + ($incoming.Count - 15) + " more") }
+
+    # What the upstream touched (relative to the merge base, i.e. only their side)
+    $touched = @(& git diff --name-only "HEAD...$Upstream")
 }
 
-$incoming = @(& git log --oneline "HEAD..$Upstream")
-if ($incoming.Count -eq 0) {
-    Write-Info "already up to date with $Upstream"
-    exit 0
-}
-
-Write-Info ("incoming commits: " + $incoming.Count)
-$incoming | Select-Object -First 15 | ForEach-Object { Write-Host ("  " + $_) }
-if ($incoming.Count -gt 15) { Write-Host ("  ... and " + ($incoming.Count - 15) + " more") }
-
-# What the upstream touched (relative to the merge base, i.e. only their side)
-$touched = @(& git diff --name-only "HEAD...$Upstream")
 $buildInputs = @($touched | Where-Object { $_ -match '^(web/|simple-mind-map/|vendor/|ai-assistant/|pi-ext/|copy\.js$|index\.html$)' })
 $depInputs = @($touched | Where-Object { $_ -match '^windows/requirements' })
+$piInputs = @($touched | Where-Object { $_ -match '^(skills/|mcp/|scripts/install_pi_resources\.py$)' })
 
-Write-Info "merging $Upstream into $Branch ..."
-& git merge --no-edit $Upstream
-if ($LASTEXITCODE -ne 0) {
-    $conflicts = @(& git diff --name-only --diff-filter=U)
-    Write-Warn 'merge stopped with conflicts:'
-    $conflicts | ForEach-Object { Write-Host ("  " + $_) }
-    Write-Host ''
-    Write-Host 'How to resolve:'
-    Write-Host '  * index.html is a build artifact - take either side, the next'
-    Write-Host '    build regenerates it:   git checkout --theirs index.html'
-    Write-Host '  * everything else: edit the file, then git add it'
-    Write-Host '  * finish with:  git commit --no-edit'
-    Write-Host '  * then rerun this script (it will skip the merge and just verify)'
-    Write-Host '  * to give up:   git merge --abort'
-    exit 1
+if (-not $VerifyOnly) {
+    Write-Info "merging $Upstream into $Branch ..."
+    & git merge --no-edit $Upstream
+    if ($LASTEXITCODE -ne 0) {
+        $conflicts = @(& git diff --name-only --diff-filter=U)
+        Write-Warn 'merge stopped with conflicts:'
+        $conflicts | ForEach-Object { Write-Host ("  " + $_) }
+        Write-Host ''
+        Write-Host 'How to resolve:'
+        Write-Host '  * index.html is a build artifact - take either side, the next'
+        Write-Host '    build regenerates it:   git checkout --theirs index.html'
+        Write-Host '  * everything else: edit the file, then git add it'
+        Write-Host '  * finish with:  git commit --no-edit'
+        Write-Host '  * then rerun with -VerifyOnly to rebuild, sync pi resources, and test:'
+        Write-Host '      powershell -ExecutionPolicy Bypass -File .\windows\sync-upstream.ps1 -VerifyOnly'
+        Write-Host '  * to give up:   git merge --abort'
+        exit 1
+    }
+
+    Write-Info ("merged. HEAD = " + (& git log --oneline -1))
 }
-
-Write-Info ("merged. HEAD = " + (& git log --oneline -1))
 
 if ($depInputs.Count -gt 0) {
     Write-Warn ('windows/requirements*.txt changed (' + ($depInputs -join ', ') + ')')
     Write-Warn 'refresh the virtualenv with: powershell -ExecutionPolicy Bypass -File .\windows\install.ps1'
 }
 
+$Python = Join-Path $Root '.venv\Scripts\python.exe'
+$PiResourcesScript = Join-Path $Root 'scripts\install_pi_resources.py'
+if ($VerifyOnly -or $forceBuildAndPi -or $piInputs.Count -gt 0) {
+    if ((Test-Path -LiteralPath $Python) -and (Test-Path -LiteralPath $PiResourcesScript)) {
+        Write-Info 'syncing pi resources (skills + MCP bridges) ...'
+        $env:PYTHONUTF8 = '1'
+        & $Python $PiResourcesScript $Root
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn 'pi resources install failed (skills/MCP bridges); continuing.'
+        }
+    }
+    elseif (-not (Test-Path -LiteralPath $Python)) {
+        Write-Warn '.venv missing; skipping pi resources sync'
+    }
+}
+
 if ($SkipBuild) {
     Write-Warn 'frontend build skipped (-SkipBuild)'
 }
-elseif ($buildInputs.Count -gt 0) {
-    Write-Info ('frontend rebuild needed, upstream touched: ' + (($buildInputs | Select-Object -First 5) -join ', '))
+elseif ($forceBuildAndPi -or $buildInputs.Count -gt 0) {
+    if ($buildInputs.Count -gt 0) {
+        Write-Info ('frontend rebuild needed, upstream touched: ' + (($buildInputs | Select-Object -First 5) -join ', '))
+    }
+    else {
+        Write-Info 'frontend rebuild needed (-VerifyOnly)'
+    }
     $node = Get-Command node -ErrorAction SilentlyContinue
     if (-not $node) {
         Write-Warn 'node not found; run windows\install.ps1 to (re)install the toolchain'
@@ -167,12 +212,12 @@ if ($SkipTests) {
     Write-Warn 'tests skipped (-SkipTests)'
 }
 else {
-    $Python = Join-Path $Root '.venv\Scripts\python.exe'
     if (-not (Test-Path $Python)) {
         Write-Warn '.venv missing; run windows\install.ps1 first'
     }
     else {
         Write-Info 'running pytest ...'
+        $env:PYTHONUTF8 = '1'
         $env:PYTHONPYCACHEPREFIX = Join-Path $env:TEMP 'comind-sync-pycache'
         $BaseTemp = Join-Path $env:TEMP ('comind-sync-' + [Guid]::NewGuid().ToString('N'))
         & $Python -m pytest tests -p no:cacheprovider --basetemp $BaseTemp -q
