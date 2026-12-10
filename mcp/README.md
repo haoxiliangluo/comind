@@ -350,3 +350,30 @@ python3 scripts/install_pi_resources.py [APP_DIR]
 
 > 注意：`comind_mcp.py` **不会**注册给 pi —— pi 侧已有原生脑图工具，再接一遍会出现两套。
 > 它只给 Codex / agy / Claude Desktop 这类外部客户端用。
+
+## 并行委派（`ask_agents_parallel`）
+
+一次把多份任务同时交给不同分支助理，统一收回执——接住 agy/Codex 的并行子 agent 能力。
+
+```json
+POST /api/agent/tasks
+{
+  "timeout": 300,
+  "tasks": [
+    {"map_key": "杂项.smm.json", "handle": "@hpgls", "message": "查一下 192.168.0.58 的登录问题"},
+    {"map_key": "ros.smm.json",  "handle": "@tv5a3", "message": "整理 git 树"}
+  ]
+}
+→ {"total":2,"succeeded":2,"failed":0,"elapsed_sec":2.9,"results":[{...},{...}]}
+```
+
+设计要点：
+
+| 点 | 说明 |
+|---|---|
+| **每个子任务独立调用链** | 不共享 `hops` 计数，否则 N 份任务会互相累加，六份就撞 `hops_exceeded` |
+| **并发上限 8** | 防止一次拉起几十个 pi 进程把机器打满 |
+| **同一助理仍串行** | 靠已有的 `_task_locks`，同分支并发会返回 `busy` |
+| **单个失败不影响整批** | 异常被收进该任务的 `{error}`，其他任务照常返回 |
+
+MCP 侧工具名 `ask_agents_parallel`（agy / Codex / Claude Desktop 都能调）。

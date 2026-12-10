@@ -2144,6 +2144,59 @@ class ChatSessionManager:
                     forget_trace(ctx.get("trace_id"))
             lock.release()
 
+    # ─── 并行委派（agy/Codex 一次派多份活）───
+    # 关键设计：每个子任务都开**独立调用链**（不传 call_ctx），
+    # 否则一份批量请求里的 N 个子任务会互相累加 hops，六份就撞 hops_exceeded。
+    # 防滥用靠 max_workers 上限 + 每个助理自己的 _task_locks（同助理并发仍会 busy）。
+    def run_tasks_parallel(self, tasks: list, timeout: float = 300,
+                           max_workers: int = 8) -> dict:
+        """并行把多份任务交给不同助理，一次返回全部回执。"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        if not isinstance(tasks, list) or not tasks:
+            return {"error": "tasks 必须是非空数组"}
+        if len(tasks) > max_workers:
+            return {"error": "一次最多 %d 个并行任务（当前 %d）" % (max_workers, len(tasks))}
+        started = time.time()
+        results: list = [None] * len(tasks)
+
+        def _one(idx: int, t: dict) -> dict:
+            try:
+                map_key = str(t.get("map_key") or "").strip()
+                if not map_key:
+                    return {"index": idx, "error": "缺少 map_key"}
+                branch = str(t.get("branch_uid") or "").strip()
+                handle = str(t.get("handle") or "").strip().lstrip("@")
+                if handle and not branch:
+                    ag = self.resolve_agent(map_key, handle=handle)
+                    if "error" in ag:
+                        return {"index": idx, "error": ag["error"]}
+                    branch = ag.get("branch_uid") or ""
+                msg = str(t.get("message") or t.get("ask") or "").strip()
+                if not msg:
+                    return {"index": idx, "error": "缺少 message"}
+                r = self.run_task(map_key, branch, msg, timeout=timeout)  # 不传 call_ctx → 独立链
+                r["index"] = idx
+                r["handle"] = handle or None
+                return r
+            except Exception as exc:  # 单个任务异常不能拖垮整批
+                return {"index": idx, "error": "任务异常：%s" % exc}
+
+        with ThreadPoolExecutor(max_workers=min(len(tasks), max_workers)) as pool:
+            futures = [pool.submit(_one, i, t) for i, t in enumerate(tasks)]
+            for fut in as_completed(futures):
+                r = fut.result()
+                results[int(r.get("index", 0))] = r
+
+        ok = sum(1 for r in results if r and r.get("ok"))
+        return {
+            "ok": ok == len(tasks),
+            "total": len(tasks),
+            "succeeded": ok,
+            "failed": len(tasks) - ok,
+            "elapsed_sec": round(time.time() - started, 1),
+            "results": results,
+        }
+
     def get_map_stats(self, map_key: str) -> dict:
         """整图用量：当前 mapping 里该图**所有分支**会话累加。
 

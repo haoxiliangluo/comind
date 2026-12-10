@@ -667,6 +667,33 @@ def api_agent_task(body: AgentTaskBody):
         caller_skey=caller_skey,
     )
 
+class AgentTasksBody(BaseModel):
+    tasks: list = []
+    timeout: float = 300
+
+
+@app.post("/api/agent/tasks")
+def api_agent_tasks(body: AgentTasksBody):
+    """并行委派：一次把多份任务发给不同助理（不同分支），并发执行后统一返回。
+
+    每个子任务走独立调用链（不共享 hops），所以 N 个并行任务不会撞上
+    「单链委派次数超限」；防滥用靠并发上限 8 + 各助理自己的任务锁。
+    """
+    if not isinstance(body.tasks, list) or not body.tasks:
+        raise HTTPException(400, "tasks 必须是非空数组 / tasks must be a non-empty array")
+    for t in body.tasks:
+        if not isinstance(t, dict):
+            raise HTTPException(400, "tasks 里每一项都必须是对象")
+        mk = str(t.get("map_key") or "").strip()
+        if not mk:
+            raise HTTPException(400, "每个任务都需要 map_key")
+        _check_map_key(mk)
+        msg = str(t.get("message") or t.get("ask") or "")
+        if len(msg) > 30000:
+            raise HTTPException(400, "单个任务的消息过长（限 30000 字符）")
+    return chat_manager.run_tasks_parallel(body.tasks, timeout=body.timeout)
+
+
 @app.get("/api/agent/resolve")
 def api_agent_resolve(map_key: str = Query(...), handle: str = "", branch: str = ""):
     """把助理短码（@xxxxx）或 branch_uid 解回具体 agent（含节点路径）。"""

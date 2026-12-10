@@ -212,6 +212,42 @@ def tool_ask_agent(args: dict) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
+def tool_ask_agents_parallel(args: dict) -> str:
+    """一次把多份任务发给不同助理，并发执行后统一返回。"""
+    tasks = (args or {}).get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return json.dumps({"error": "需要 tasks 数组"}, ensure_ascii=False)
+    if len(tasks) > 8:
+        return json.dumps({"error": "一次最多 8 个并行任务"}, ensure_ascii=False)
+    payload = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            return json.dumps({"error": "tasks 每项必须是对象"}, ensure_ascii=False)
+        mk = str(t.get("map_key") or "").strip()
+        if not mk:
+            return json.dumps({"error": "每个任务需要 map_key"}, ensure_ascii=False)
+        item = {
+            "map_key": mk,
+            "branch_uid": str(t.get("branch_uid") or "").strip(),
+            "handle": str(t.get("handle") or "").strip(),
+            "message": str(t.get("message") or t.get("ask") or "").strip(),
+        }
+        if not item["message"]:
+            return json.dumps({"error": "每个任务需要 message（或 ask）"}, ensure_ascii=False)
+        payload.append(item)
+    try:
+        wait = float((args or {}).get("timeout") or 300)
+    except (TypeError, ValueError):
+        wait = 300.0
+    wait = max(30.0, min(wait, 1800.0))
+    return _http(
+        "POST",
+        "/api/agent/tasks",
+        {"tasks": payload, "timeout": wait},
+        timeout=wait + 60.0,  # 并行整体超时和单个任务同一个量级，留点余量
+    )
+
+
 def tool_agent_history(args: dict) -> str:
     """读某个助理的聊天记录（按 handle 短码或 branch_uid）。"""
     mk = _need(args, "map_key")
@@ -326,6 +362,37 @@ def _tools() -> list[dict]:
             },
         },
         {
+            "name": "ask_agents_parallel",
+            "description": (
+                "**并行**把多份任务同时交给多个助理（不同分支），一次返回全部回执。"
+                "每个子任务走独立调用链，不会互相消耗「单链委派次数」；"
+                "同一个助理不能同时接两个任务（会返回 busy）。"
+                "适合「让 3 个分支同时各查一块，然后我汇总」这类扇形任务。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "任务数组，最多 8 个",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "map_key": {"type": "string", "description": "脑图文件名"},
+                                "handle": {"type": "string", "description": "助理短码（如 @kmcdq）"},
+                                "branch_uid": {"type": "string", "description": "或直接给 branch_uid"},
+                                "message": {"type": "string", "description": "要该助理做的事"},
+                            },
+                            "required": ["map_key", "message"],
+                        },
+                    },
+                    "timeout": {"type": "number", "description": "单个任务最长等待秒数，默认 300"},
+                },
+                "required": ["tasks"],
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "ask_agent",
             "description": (
                 "把任务交给脑图里的 AI 助理执行（同步等待，助理可以调研、思考并**直接改图**），"
@@ -364,6 +431,7 @@ HANDLERS = {
     "get_background": tool_get_background,
     "list_agents": tool_list_agents,
     "get_agent_history": tool_agent_history,
+    "ask_agents_parallel": tool_ask_agents_parallel,
     "ask_agent": tool_ask_agent,
 }
 
