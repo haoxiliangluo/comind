@@ -859,3 +859,26 @@ html.comind-dark .ai-settings-save {
 }
 html.comind-dark .ai-bg-save:hover,
 html.comind-dark .ai-settings-save:hover { background: #2ea043; }
+
+/* ── 深色补漏 4：会话列表分页条 + 回滚列表头 ──
+ * .ai-session-pager 是 sticky 白条，列表底部的 ‹ 1/3 › 和按钮；
+ * 之前在扫描里没暴露是因为列表默认隐藏，打开 📂 才渲染。 */
+html.comind-dark .ai-session-pager {
+  background: var(--cd-bg-panel); border-top-color: var(--cd-border-soft);
+  color: var(--cd-fg-dim);
+}
+html.comind-dark .ai-session-pager button {
+  background: var(--cd-bg-input); border-color: var(--cd-border); color: var(--cd-fg);
+}
+html.comind-dark .ai-session-pager button:hover:not(:disabled) {
+  background: var(--cd-bg-hover); border-color: var(--cd-accent); color: #4daafc;
+}
+html.comind-dark .ai-session-pager button:disabled {
+  background: var(--cd-bg-raise); color: #5a5a5a; border-color: var(--cd-border-soft);
+}
+html.comind-dark .ai-rollback-head { color: var(--cd-fg); }
+html.comind-dark .ai-rollback-badge { background: #3d3016; color: #e8b45a; }
+html.comind-dark .ai-rollback-msg { color: var(--cd-fg-dim); }
+/* 会话列表里的分支徽标（浅黄/浅灰底） */
+html.comind-dark .ai-session-branch { background: #3d3016; color: #e8b45a; }
+html.comind-dark .ai-session-branch.root { background: #2d2d30; color: var(--cd-fg-dim); }
