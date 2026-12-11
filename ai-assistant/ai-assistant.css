@@ -879,6 +879,7 @@ html.comind-dark .ai-session-pager button:disabled {
 html.comind-dark .ai-rollback-head { color: var(--cd-fg); }
 html.comind-dark .ai-rollback-badge { background: #3d3016; color: #e8b45a; }
 html.comind-dark .ai-rollback-msg { color: var(--cd-fg-dim); }
-/* 会话列表里的分支徽标（浅黄/浅灰底） */
-html.comind-dark .ai-session-branch { background: #3d3016; color: #e8b45a; }
+/* 会话列表里的分支徽标：背景统一用 root 的深灰，只用文字颜色区分分支/root
+ * （原来分支给的是深棕底 #3d3016，和 root 的深灰底不一致，看着像两种控件） */
+html.comind-dark .ai-session-branch { background: #2d2d30; color: #e8b45a; }
 html.comind-dark .ai-session-branch.root { background: #2d2d30; color: var(--cd-fg-dim); }
