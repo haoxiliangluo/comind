@@ -54,6 +54,10 @@
       darkMode: "深色模式",
       darkOn: "🌙 已切换到深色模式",
       darkOff: "☀️ 已切换到浅色模式",
+      prefStats: "显示用量条（tokens · 费用 · 上下文）",
+      prefHandle: "分支标签显示 @短码",
+      prefNodeCopy: "右键菜单提供「复制节点引用」",
+      prefStatsHint: "关闭后隐藏面板底部的 token / 费用统计",
       statsTooltip: "当前分支会话：输入（缓存未命中）/ 输出 / 缓存读 · 总计=三者相加（同 DeepSeek 后台的 token 总量）· 费用 · 上下文窗口占用",
       statsTotal: "总计",
       statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
@@ -158,6 +162,10 @@
       darkMode: "Dark mode",
       darkOn: "🌙 Dark mode on",
       darkOff: "☀️ Light mode on",
+      prefStats: "Show usage bar (tokens · cost · context)",
+      prefHandle: "Show @handle on branch label",
+      prefNodeCopy: "Right-click menu: copy node reference",
+      prefStatsHint: "Hides the token / cost bar at the bottom of the panel",
       statsTooltip: "This branch: input (cache miss) / output / cache read · total = their sum (same as the token total on the DeepSeek dashboard) · cost · context window usage",
       statsTotal: "total",
       statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
@@ -578,6 +586,10 @@
               <div class="ai-settings-body">
                 <label class="ai-pref-row"><input type="checkbox" id="ai-pref-follow"> <span>${t("followBranch")}</span></label>
                 <div class="ai-pref-hint">${t("followBranchHint")}</div>
+                <label class="ai-pref-row"><input type="checkbox" id="ai-pref-stats"> <span>${t("prefStats")}</span></label>
+                <label class="ai-pref-row"><input type="checkbox" id="ai-pref-handle"> <span>${t("prefHandle")}</span></label>
+                <label class="ai-pref-row"><input type="checkbox" id="ai-pref-nodecopy"> <span>${t("prefNodeCopy")}</span></label>
+                <div class="ai-pref-hint">${t("prefStatsHint")}</div>
               </div>
             </details>
           </div>
@@ -630,6 +642,15 @@
     document.getElementById("ai-hist").addEventListener("click", toggleSessions);
     document.getElementById("ai-bg").addEventListener("click", openBg);
     document.getElementById("ai-dark").addEventListener("click", toggleDarkMode);
+    // 交互偏好开关
+    const bindPref = (id, name) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener("change", () => prefSet(name, el.checked));
+    };
+    bindPref("ai-pref-stats", "stats");
+    bindPref("ai-pref-handle", "handle");
+    bindPref("ai-pref-nodecopy", "nodecopy");
     document.getElementById("ai-bg-close").addEventListener("click", closeBg);
     document.getElementById("ai-bg-save").addEventListener("click", saveBg);
     document.getElementById("ai-settings").addEventListener("click", openSettings);
@@ -1422,7 +1443,8 @@
     if (ag && ag.deleted) display = t("deleted");
     // 带上短码：面板窄，标签本身只显示 4 字 + @handle，完整名字进 title
     const handle = currentAgentHandle();
-    el.textContent = handle ? display + " @" + handle : display;
+    const showHandle = prefGet("handle");
+    el.textContent = (handle && showHandle) ? display + " @" + handle : display;
     el.title = t("agentHandleHint", { handle: handle ? "@" + handle : "—" });
     el.classList.toggle("is-branch", !!_currentBranch);
   }
@@ -2268,6 +2290,43 @@
   }
 
   /* ── 背景信息 ── */
+  /* ── 交互偏好（本地开关，只影响 UI，不写进脑图文件）──
+   * 这几个功能偏重度使用：默认全关，用户在设置 → 偏好里自己打开。
+   * 存 localStorage，换机器/换浏览器各管各的。 */
+  const PREF = {
+    stats: { key: "comind_pref_stats", def: false },
+    handle: { key: "comind_pref_handle", def: false },
+    nodecopy: { key: "comind_pref_nodecopy", def: true },
+  };
+  function prefGet(name) {
+    const cfg = PREF[name];
+    if (!cfg) return false;
+    try {
+      const v = localStorage.getItem(cfg.key);
+      return v === null ? cfg.def : v === "1";
+    } catch (_) { return cfg.def; }
+  }
+  function prefSet(name, val) {
+    const cfg = PREF[name];
+    if (!cfg) return;
+    try { localStorage.setItem(cfg.key, val ? "1" : "0"); } catch (_) {}
+    applyPrefs();
+  }
+  function applyPrefs() {
+    // 用量条：用 body 类控制显隐
+    document.body.classList.toggle("comind-no-stats", !prefGet("stats"));
+    // 分支标签里的 @短码
+    loadAgentLabel();
+    // 右键菜单复制项：installNodeContextMenu 里每次注入前读一次偏好
+  }
+  function syncPrefCheckboxes() {
+    const map = { "ai-pref-stats": "stats", "ai-pref-handle": "handle", "ai-pref-nodecopy": "nodecopy" };
+    Object.keys(map).forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = prefGet(map[id]);
+    });
+  }
+
   /* ── 深色模式（对齐 VSCode 风格）──
    * UI 部分：CoMind 上游早就预留了 localConfig.isDark，十多个 Vue 组件都有 &.isDark
    * 样式（右键菜单、导航器、设置面板…），只是没给入口。这里补开关：
@@ -2416,6 +2475,7 @@
   }
 
   function openSettings(focusProvider) {
+    syncPrefCheckboxes();   // 每次打开都把 checkbox 与 localStorage 对齐
     const drawer = document.getElementById("ai-settings-drawer");
     drawer.classList.remove("hidden");
     restoreSettingsGroupStates();
@@ -3137,6 +3197,7 @@
       }
       const refs = nodeRefs(node);
       if (!refs.uid) return;
+      if (!prefGet("nodecopy")) return;   // 偏好在设置里关掉了就不碰原生菜单
       // 等 Vue 把原菜单渲染出来再追加（同一帧太早）
       setTimeout(() => {
         if (injectIntoNativeMenu(refs)) return;
@@ -3157,6 +3218,9 @@
     installCenterWithPanel(mindMap);
     installEscBackToCanvas(mindMap);
     installNodeContextMenu(mindMap);
+    // 交互偏好：启动时套用（用量条显隐 / 标签短码）
+    setTimeout(applyPrefs, 0);
+    setTimeout(applyPrefs, 800);
     // 深色状态与文件里的 localConfig.isDark 对齐（store 就绪后再同步）
     setTimeout(syncDarkState, 0);
     setTimeout(syncDarkState, 800);

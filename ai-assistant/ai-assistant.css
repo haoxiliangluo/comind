@@ -657,8 +657,18 @@ html.comind-dark .ai-quote-chip {
 }
 html.comind-dark .ai-quote-chip .x { color: var(--cd-fg-faint); }
 html.comind-dark .ai-msg-quote {
-  background: rgba(255,255,255,.05); border-left: 2px solid var(--cd-accent); color: var(--cd-fg-dim);
+  background: rgba(255,255,255,.04);
+  border-left: 3px solid #4d4d4d;      /* 中性灰：引用不是按钮，不用蓝色强调 */
+  color: var(--cd-fg-dim);
 }
+html.comind-dark .ai-msg-quote-label { color: var(--cd-fg-faint); }
+html.comind-dark .ai-msg-quote-text  { color: var(--cd-fg-dim); }
+/* 用户气泡内的引用（浅色是白色半透明，深色下要压暗） */
+html.comind-dark .ai-bubble.user .ai-msg-quote {
+  background: rgba(255,255,255,.06); border-left-color: #5a5a5a;
+}
+html.comind-dark .ai-bubble.user .ai-msg-quote-label { color: var(--cd-fg-faint); }
+html.comind-dark .ai-bubble.user .ai-msg-quote-text  { color: var(--cd-fg-dim); }
 
 /* 工具条（模型/思考/功能按钮） */
 html.comind-dark .ai-toolbar {
@@ -921,3 +931,8 @@ html.comind-dark .ai-key-clear {
 html.comind-dark .ai-key-save:hover { background: #238636; border-color: #2ea043; }
 html.comind-dark .ai-pref-row { color: var(--cd-fg); }
 html.comind-dark .ai-pref-hint, html.comind-dark .ai-shortcut-desc { color: var(--cd-fg-dim); }
+
+
+/* ── 交互偏好开关（设置 → 偏好）──
+ * 这几个功能偏重度用户，默认关闭，用 <body> 上的类控制显隐。 */
+body.comind-no-stats .ai-stats-bar { display: none !important; }
