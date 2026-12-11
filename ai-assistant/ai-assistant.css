@@ -114,7 +114,9 @@
   margin-bottom: 10px; line-height: 1.6; word-break: break-word;
   box-shadow: 0 1px 2px rgba(0,0,0,.05);
 }
-.ai-bubble.user { margin-left: auto; background: #409eff; color: #fff; border-bottom-right-radius: 3px; }
+/* width: fit-content —— 气泡宽度跟着文字走。否则 block 元素会先撑到 max-width
+ * （实测短消息：气泡 399px、文字 169px、右侧空 206px），看着像「文字贴在滚动条最左边」。 */
+.ai-bubble.user { margin-left: auto; width: fit-content; max-width: 88%; background: #409eff; color: #fff; border-bottom-right-radius: 3px; }
 .ai-bubble.assistant { margin-right: auto; background: #fff; border: 1px solid #e4e7ed; border-bottom-left-radius: 3px; }
 /* ── 消息引用（微信式）── */
 .ai-bubble { position: relative; }
@@ -795,6 +797,7 @@ html.comind-dark .ai-bg-textarea {
 
 /* ── 用户消息：再拉开一点辨识度（暗色下纯深灰块和背景太接近，容易看成“靠左”）── */
 html.comind-dark .ai-bubble.user {
+  width: fit-content;                  /* 短消息气泡不要被撑满，文字才靠得贴右 */
   background: #30363d;                 /* 比 #1e1e1e 亮一档 */
   border: 1px solid #444c56;
   color: #e6edf3;
