@@ -855,14 +855,28 @@ class KeysBody(BaseModel):
     provider: str
     key: str | None = None
 
+def _mask_key(value: str) -> str:
+    """只露头尾，中间省略 —— 用于让用户确认「存的是哪一串」，但不泄露完整 key。"""
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if len(v) <= 12:
+        return v[:3] + "…" + v[-2:]
+    return v[:9] + "…" + v[-4:]
+
+
 @app.get("/api/keys")
 def api_keys_get():
-    """返回各 provider 是否已配置 key（绝不回传明文）。"""
+    """返回各 provider 是否已配置 key + 掩码（绝不回传明文）。"""
     keys = chat_service.PROVIDER_KEYS
     configured = {}
+    masks = {}
     for prov_id, env_var in chat_service.PROVIDER_ENV.items():
-        configured[prov_id] = bool(keys.get(env_var))
-    return {"configured": configured}
+        val = keys.get(env_var) or ""
+        configured[prov_id] = bool(val)
+        if val:
+            masks[prov_id] = _mask_key(val)
+    return {"configured": configured, "masks": masks}
 
 
 @app.get("/api/health")

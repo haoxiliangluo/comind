@@ -58,6 +58,7 @@
       prefHandle: "分支标签显示 @短码",
       prefNodeCopy: "右键菜单提供「复制节点引用」",
       prefStatsHint: "关闭后隐藏面板底部的 token / 费用统计",
+      keySavedMask: "已保存 {mask}（留空保存则保持不变）",
       statsTooltip: "当前分支会话：输入（缓存未命中）/ 输出 / 缓存读 · 总计=三者相加（同 DeepSeek 后台的 token 总量）· 费用 · 上下文窗口占用",
       statsTotal: "总计",
       statsMapTooltip: "整张脑图所有分支 AI 助理的累计用量",
@@ -166,6 +167,7 @@
       prefHandle: "Show @handle on branch label",
       prefNodeCopy: "Right-click menu: copy node reference",
       prefStatsHint: "Hides the token / cost bar at the bottom of the panel",
+      keySavedMask: "Saved {mask} (leave blank to keep it)",
       statsTooltip: "This branch: input (cache miss) / output / cache read · total = their sum (same as the token total on the DeepSeek dashboard) · cost · context window usage",
       statsTotal: "total",
       statsMapTooltip: "All AI assistant branches on this mind map, accumulated",
@@ -2484,6 +2486,7 @@
     list.innerHTML = '<div class="ai-keys-loading">' + t("loading") + '</div>';
     fetch("/api/keys").then((r) => r.json()).then((d) => {
       const cfg = d.configured || {};
+      const masks = d.masks || {};
       list.innerHTML = "";
       KEY_PROVIDERS.forEach((p) => {
         const ok = !!cfg[p.id];
@@ -2493,8 +2496,9 @@
           '<div class="ai-key-head"><span>' + p.name + "</span>" +
           '<span class="ai-key-badge' + (ok ? " on" : "") + '">' + (ok ? t("configured") : t("notConfigured")) + "</span></div>" +
           '<div class="ai-key-body">' +
-          '<div class="ai-key-line"><input type="password" class="ai-key-input" placeholder="' + (p.placeholder || t("pasteKey")) +
-          '" data-provider="' + p.id + '" autocomplete="off" spellcheck="false">' +
+          '<div class="ai-key-line"><input type="password" class="ai-key-input" placeholder="' +
+          (ok && masks[p.id] ? t("keySavedMask", { mask: masks[p.id] }) : (p.placeholder || t("pasteKey"))) +
+          '" data-provider="' + p.id + '" autocomplete="off" spellcheck="false" data-mask="' + (masks[p.id] || "") + '">' +
           '<button type="button" class="ai-key-eye" data-provider="' + p.id + '" title="' + t("showHide") + '">👁</button></div>' +
           '<div class="ai-key-actions">' +
           '<button type="button" class="ai-key-btn save" data-provider="' + p.id + '">' + t("save") + '</button>' +
