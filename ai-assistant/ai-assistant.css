@@ -798,3 +798,64 @@ html.comind-dark .ai-bubble.user {
   border-radius: 8px 8px 3px 8px;
 }
 html.comind-dark .ai-bubble.user a { color: #7cc7ff; }
+
+/* ── 深色补漏 2：背景信息抽屉 / 设置抽屉 / 顶部标签 / 悬浮按钮 ──
+ * 这些是弹层和徽标，第一版皮肤只处理了消息区和列表，全被漏掉。
+ * 用无头浏览器扫「背景色亮度 > 140 的可见元素」找出来的清单。 */
+html.comind-dark .ai-agent-label {
+  background: #1f3a5f; color: #7cc7ff;      /* 原来是 #ecf5ff 浅蓝底，暗色下像白边 */
+}
+html.comind-dark .ai-agent-label.is-branch {
+  background: #3d3016; color: #e8b45a;      /* 分支：原来是 #fdf6ec 浅黄底 */
+}
+html.comind-dark .ai-quote-btn {
+  background: var(--cd-bg-raise); color: var(--cd-fg-dim); border-color: var(--cd-border);
+  box-shadow: none;
+}
+html.comind-dark .ai-quote-btn:hover { color: #4daafc; border-color: #4daafc; }
+html.comind-dark .ai-jump-bottom {
+  background: var(--cd-bg-raise); color: #4daafc; border-color: var(--cd-border);
+  box-shadow: 0 2px 8px rgba(0,0,0,.5);
+}
+html.comind-dark .ai-jump-bottom:hover { background: var(--cd-bg-hover); border-color: var(--cd-accent); }
+
+/* 背景信息抽屉 */
+html.comind-dark .ai-bg-drawer { background: var(--cd-bg-panel); color: var(--cd-fg); }
+html.comind-dark .ai-bg-drawer textarea,
+html.comind-dark .ai-bg-textarea {
+  background: var(--cd-bg-input); color: var(--cd-fg);
+  border-color: var(--cd-border); border-radius: 6px;
+}
+html.comind-dark .ai-bg-drawer textarea:focus { border-color: var(--cd-accent); }
+html.comind-dark .ai-bg-close { background: #4a4a4a; color: var(--cd-fg); }
+html.comind-dark .ai-bg-close:hover { background: #5a5a5a; }
+
+/* 设置抽屉 */
+html.comind-dark .ai-settings-drawer { background: var(--cd-bg-panel); color: var(--cd-fg); }
+html.comind-dark .ai-settings-group {
+  background: var(--cd-bg-raise); border-color: var(--cd-border); box-shadow: none;
+}
+html.comind-dark .ai-settings-group summary { color: var(--cd-fg); }
+html.comind-dark .ai-settings-group summary:hover { color: #4daafc; }
+html.comind-dark .ai-settings-body { color: var(--cd-fg-dim); }
+html.comind-dark .ai-settings-close,
+html.comind-dark .ai-settings-drawer button {
+  background: #4a4a4a; color: var(--cd-fg); border-color: var(--cd-border);
+}
+html.comind-dark .ai-shortcut-keys {
+  background: var(--cd-bg-input); color: var(--cd-fg-dim); border-color: var(--cd-border);
+}
+html.comind-dark .ai-shortcut-keys kbd {
+  background: var(--cd-bg-raise); color: var(--cd-fg);
+  border: 1px solid var(--cd-border); border-radius: 3px; padding: 0 4px;
+}
+html.comind-dark .ai-keys-list { background: var(--cd-bg-raise); }
+html.comind-dark .ai-key-row { color: var(--cd-fg); }
+
+/* 深色下按钮统一：保存类主按钮用柔和的绿（原来 #67c23a 在纯黑背景上刺眼） */
+html.comind-dark .ai-bg-save,
+html.comind-dark .ai-settings-save {
+  background: #238636; color: #fff; border-color: #2ea043;
+}
+html.comind-dark .ai-bg-save:hover,
+html.comind-dark .ai-settings-save:hover { background: #2ea043; }
