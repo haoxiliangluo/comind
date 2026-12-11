@@ -890,3 +890,34 @@ html.comind-dark .ai-rollback-msg { color: var(--cd-fg-dim); }
  * （原来分支给的是深棕底 #3d3016，和 root 的深灰底不一致，看着像两种控件） */
 html.comind-dark .ai-session-branch { background: #2d2d30; color: #e8b45a; }
 html.comind-dark .ai-session-branch.root { background: #2d2d30; color: var(--cd-fg-dim); }
+
+/* ── 深色补漏 5：设置抽屉「模型设置」的 key 行 ──
+ * 之前只补了 .ai-key-row 的文字色，背景还是 #fff；
+ * 徽标 .ai-key-badge 也是浅灰/浅绿。扫描设置抽屉（172 元素）抓出来的。 */
+html.comind-dark .ai-key-row {
+  background: var(--cd-bg-raise); border-color: var(--cd-border);
+  box-shadow: none; color: var(--cd-fg);
+}
+html.comind-dark .ai-key-head { color: var(--cd-fg); }
+html.comind-dark .ai-key-badge {
+  background: #3c3c3c; color: var(--cd-fg-dim);
+}
+html.comind-dark .ai-key-badge.on {
+  background: #1c3a1c; color: #7ee787;      /* 已配置：柔和绿 */
+}
+html.comind-dark .ai-keys-hint {
+  color: var(--cd-fg-dim); border-bottom-color: var(--cd-border-soft);
+}
+html.comind-dark .ai-key-input {
+  background: var(--cd-bg-input); border-color: var(--cd-border); color: var(--cd-fg);
+}
+html.comind-dark .ai-key-input:focus {
+  border-color: var(--cd-accent); box-shadow: 0 0 0 2px rgba(0, 122, 204, .25);
+}
+html.comind-dark .ai-key-save,
+html.comind-dark .ai-key-clear {
+  background: #4a4a4a; color: var(--cd-fg); border-color: var(--cd-border);
+}
+html.comind-dark .ai-key-save:hover { background: #238636; border-color: #2ea043; }
+html.comind-dark .ai-pref-row { color: var(--cd-fg); }
+html.comind-dark .ai-pref-hint, html.comind-dark .ai-shortcut-desc { color: var(--cd-fg-dim); }
