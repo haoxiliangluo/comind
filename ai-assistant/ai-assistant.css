@@ -769,3 +769,32 @@ html.comind-dark .ai-abort::after { content: "■"; font-size: 11px; }
 /* 顶部：会话标题更突出，操作按钮弱化 */
 html.comind-dark .ai-agent-label { font-weight: 600; color: #e6e6e6; }
 html.comind-dark .ai-header .ai-title { color: #cccccc; font-size: 12.5px; letter-spacing: .2px; }
+
+/* ── 深色补漏：助理/会话切换列表 + 设置里的 key 列表 ──
+ * 这些是后加的 UI（ai-session-list / ai-keys-list），
+ * 第一版深色皮肤没覆盖到，暗色下仍是白底黑字。 */
+html.comind-dark .ai-session-list {
+  background: var(--cd-bg-panel); border-bottom-color: var(--cd-border-soft);
+}
+html.comind-dark .ai-session-item { color: var(--cd-fg); }
+html.comind-dark .ai-session-item:hover { background: var(--cd-bg-hover); }
+html.comind-dark .ai-session-item.active { color: #4daafc; font-weight: 600; }
+html.comind-dark .ai-session-item.rollback-item { color: var(--cd-fg); }
+html.comind-dark .ai-session-item .ai-rollback-msg { color: var(--cd-fg-dim); }
+html.comind-dark .ai-keys-list { background: var(--cd-bg-panel); border-color: var(--cd-border); }
+html.comind-dark .ai-key-row { color: var(--cd-fg); border-bottom-color: var(--cd-border-soft); }
+html.comind-dark .ai-key-row .ai-key-name { color: var(--cd-fg); }
+html.comind-dark .ai-key-input,
+html.comind-dark .ai-bg-textarea {
+  background: var(--cd-bg-input); color: var(--cd-fg); border-color: var(--cd-border);
+}
+
+/* ── 用户消息：再拉开一点辨识度（暗色下纯深灰块和背景太接近，容易看成“靠左”）── */
+html.comind-dark .ai-bubble.user {
+  background: #30363d;                 /* 比 #1e1e1e 亮一档 */
+  border: 1px solid #444c56;
+  color: #e6edf3;
+  max-width: 78%;                      /* 收窄，右侧留白更明显 */
+  border-radius: 8px 8px 3px 8px;
+}
+html.comind-dark .ai-bubble.user a { color: #7cc7ff; }
