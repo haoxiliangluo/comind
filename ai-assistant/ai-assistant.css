@@ -585,9 +585,13 @@ html.comind-dark .ai-agent-label { color: var(--cd-fg); }
 html.comind-dark .ai-busy { color: #d7ba7d; }
 
 /* 消息区：编辑器底色 + 细滚动条 */
-html.comind-dark .ai-messages { background: var(--cd-bg-editor); padding: 12px 14px; }
+html.comind-dark .ai-messages {
+  background: var(--cd-bg-editor);
+  /* 右侧收紧：原来 14px padding + 10px 滚动条 = 24px 空隙，看着像没贴右 */
+  padding: 12px 6px 12px 14px;
+}
 html.comind-dark .ai-messages:empty::before { color: var(--cd-fg-faint); }
-html.comind-dark .ai-messages::-webkit-scrollbar { width: 10px; }
+html.comind-dark .ai-messages::-webkit-scrollbar { width: 6px; }
 html.comind-dark .ai-messages::-webkit-scrollbar-thumb {
   background: #424242; border-radius: 5px; border: 2px solid var(--cd-bg-editor);
 }
